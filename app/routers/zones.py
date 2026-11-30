@@ -28,6 +28,7 @@ from app.services.communal_zone_service import (
     list_zones_shared_into_network,
     normalize_reference_id,
     register_communal_id,
+    registry_communal_id_taken,
     resolution_to_response_payload as communal_resolution_to_response_payload,
     resolve_communal_reference,
     zone_eligible_for_communal_assignment,
@@ -1722,6 +1723,93 @@ async def list_members_for_communal_id(
         CommunalJoinedMemberResponse.model_validate(row)
         for row in list_communal_joined_members(db, normalized)
     ]
+
+
+class CommunalJoinResponse(BaseModel):
+    communal_id: str
+    already_joined: bool = False
+    welcome_message: Optional[str] = None
+
+
+def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
+    from app.models import CommunalIdRegistry
+    from app.services.member_join_welcome_service import render_member_join_welcome
+
+    row = (
+        db.query(CommunalIdRegistry)
+        .filter(CommunalIdRegistry.reference_id == reference_id)
+        .first()
+    )
+    template = None
+    network = reference_id
+    creator_id = int(getattr(row, "creator_id", 0) or 0) if row is not None else 0
+    if creator_id:
+        creator = db.get(Owner, creator_id)
+        if creator is not None:
+            configured = (getattr(creator, "member_join_welcome", None) or "").strip()
+            template = configured or None
+            network = (getattr(creator, "zone_id", None) or "").strip() or reference_id
+    text = render_member_join_welcome(owner, network_name=network, template=template)
+    broadcast = (getattr(owner, "broadcast_name", None) or "").strip()
+    legal = f"{getattr(owner, 'first_name', '') or ''} {getattr(owner, 'last_name', '') or ''}".strip()
+    if broadcast and legal and broadcast != legal:
+        text = text.replace(legal, broadcast)
+    return text
+
+
+@router.post(
+    "/communal-ids/{reference_id}/join",
+    response_model=CommunalJoinResponse,
+    summary="Join a public Communal ID",
+    description=(
+        "Subscribe the signed-in account to a registered Communal ID. "
+        "The first join returns the member welcome message."
+    ),
+)
+async def join_communal_id(
+    reference_id: str = Path(..., min_length=3, max_length=32),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.member_join_welcome_service import notify_members_of_new_join
+
+    owner = owner_crud.get_owner(db, current_user["user_id"])
+    if not owner:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
+    normalized = normalize_reference_id(reference_id)
+    if not is_valid_reference_format(normalized):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Communal ID must be 3–32 characters (letters, numbers, hyphen, underscore).",
+        )
+    if not registry_communal_id_taken(db, normalized):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Communal ID {normalized} is not registered.",
+        )
+    current = normalize_reference_id(getattr(owner, "communal_id", None) or "")
+    if current == normalized:
+        return CommunalJoinResponse(
+            communal_id=normalized,
+            already_joined=True,
+            welcome_message=None,
+        )
+    owner.communal_id = normalized
+    db.commit()
+    db.refresh(owner)
+    welcome = await notify_members_of_new_join(db, owner)
+    if not welcome:
+        welcome = _communal_welcome_text(db, owner, normalized)
+    else:
+        broadcast = (getattr(owner, "broadcast_name", None) or "").strip()
+        legal = f"{getattr(owner, 'first_name', '') or ''} {getattr(owner, 'last_name', '') or ''}".strip()
+        if broadcast and legal and broadcast != legal:
+            welcome = welcome.replace(legal, broadcast)
+    return CommunalJoinResponse(
+        communal_id=normalized,
+        already_joined=False,
+        welcome_message=welcome,
+    )
 
 
 @router.get(
