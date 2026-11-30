@@ -625,6 +625,71 @@ def register_communal_id(db: Session, owner, reference_id: str | None = None) ->
     return normalized
 
 
+def list_joined_communal_ids(db: Session, owner) -> list[str]:
+    """Communal IDs this account belongs to, signup id first, then later joins."""
+    from app.models import CommunalMembership
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: str | None) -> None:
+        normalized = normalize_reference_id(value or "")
+        if not normalized or normalized in seen:
+            return
+        seen.add(normalized)
+        ordered.append(normalized)
+
+    add(getattr(owner, "communal_id", None))
+    if db is None or getattr(owner, "id", None) is None:
+        return ordered
+    rows = (
+        db.query(CommunalMembership.reference_id)
+        .filter(CommunalMembership.owner_id == int(owner.id))
+        .order_by(CommunalMembership.created_at.asc(), CommunalMembership.id.asc())
+        .all()
+    )
+    for (reference_id,) in rows:
+        add(reference_id)
+    return ordered
+
+
+def owner_has_joined_communal(db: Session, owner, reference_id: str) -> bool:
+    normalized = normalize_reference_id(reference_id)
+    return bool(normalized) and normalized in list_joined_communal_ids(db, owner)
+
+
+def add_communal_membership(db: Session, owner, reference_id: str) -> bool:
+    """Record a join without dropping the account's other communities.
+
+    Returns True when this communal ID is new for the account.
+    """
+    from app.models import CommunalMembership
+
+    normalized = normalize_reference_id(reference_id)
+    if not normalized:
+        return False
+    already = owner_has_joined_communal(db, owner, normalized)
+    existing = (
+        db.query(CommunalMembership.id)
+        .filter(
+            CommunalMembership.owner_id == int(owner.id),
+            CommunalMembership.reference_id == normalized,
+        )
+        .first()
+    )
+    if existing is None:
+        db.add(
+            CommunalMembership(
+                owner_id=int(owner.id),
+                reference_id=normalized,
+            )
+        )
+    if not normalize_reference_id(getattr(owner, "communal_id", None) or ""):
+        owner.communal_id = normalized
+    db.flush()
+    return not already
+
+
 def assign_owner_communal_id(db: Session, owner) -> str:
     """No-op: Individuals/members are no longer issued Communal IDs.
 

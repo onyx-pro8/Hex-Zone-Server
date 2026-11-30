@@ -229,6 +229,10 @@ class OwnerResponse(OwnerBase):
     created_at: datetime
     updated_at: datetime
     platform_staff_role: str = "none"
+    joined_communal_ids: List[str] = Field(
+        default_factory=list,
+        description="Every Communal ID this account has joined, including the signup id.",
+    )
 
     class Config:
         from_attributes = True

@@ -141,9 +141,22 @@ def list_communal_joined_members(db: Session, reference_id: str) -> list[dict]:
     normalized = normalize_reference_id(reference_id)
     if not normalized:
         return []
+    from sqlalchemy import or_
+
+    from app.models import CommunalMembership
+
+    member_ids = [
+        row[0]
+        for row in db.query(CommunalMembership.owner_id)
+        .filter(CommunalMembership.reference_id == normalized)
+        .all()
+    ]
+    filters = [Owner.communal_id == normalized]
+    if member_ids:
+        filters.append(Owner.id.in_(tuple(member_ids)))
     members = (
         db.query(Owner)
-        .filter(Owner.communal_id == normalized)
+        .filter(or_(*filters))
         .order_by(Owner.first_name.asc(), Owner.last_name.asc(), Owner.id.asc())
         .all()
     )

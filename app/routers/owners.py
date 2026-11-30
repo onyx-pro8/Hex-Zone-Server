@@ -283,10 +283,13 @@ async def get_current_owner(
     ):
         db.commit()
         db.refresh(owner)
+    from app.services.communal_zone_service import list_joined_communal_ids
+
     payload = OwnerDetailResponse.model_validate(_normalize_owner_name(owner)).model_dump()
     payload["avatar_url"] = client_avatar_url(
         str(request.base_url), owner.id, getattr(owner, "avatar_url", None)
     )
+    payload["joined_communal_ids"] = list_joined_communal_ids(db, owner)
     return OwnerDetailResponse(**payload)
 
 

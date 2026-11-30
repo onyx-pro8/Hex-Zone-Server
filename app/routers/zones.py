@@ -28,6 +28,7 @@ from app.services.communal_zone_service import (
     list_zones_shared_into_network,
     normalize_reference_id,
     register_communal_id,
+    add_communal_membership,
     registry_communal_id_taken,
     resolution_to_response_payload as communal_resolution_to_response_payload,
     resolve_communal_reference,
@@ -1787,16 +1788,15 @@ async def join_communal_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Communal ID {normalized} is not registered.",
         )
-    current = normalize_reference_id(getattr(owner, "communal_id", None) or "")
-    if current == normalized:
+    is_new = add_communal_membership(db, owner, normalized)
+    db.commit()
+    db.refresh(owner)
+    if not is_new:
         return CommunalJoinResponse(
             communal_id=normalized,
             already_joined=True,
             welcome_message=None,
         )
-    owner.communal_id = normalized
-    db.commit()
-    db.refresh(owner)
     welcome = await notify_members_of_new_join(db, owner)
     if not welcome:
         welcome = _communal_welcome_text(db, owner, normalized)
