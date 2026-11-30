@@ -1538,6 +1538,85 @@ async def list_communal_ids_public(db: Session = Depends(get_db)):
     return [CommunalIdListItem.model_validate(row) for row in usable]
 
 
+class CommunalPreviewMember(BaseModel):
+    id: str
+    name: str
+
+
+class CommunalPreviewResponse(BaseModel):
+    reference_id: str
+    creator_id: Optional[int] = None
+    creator_name: Optional[str] = None
+    creator_broadcast_name: Optional[str] = None
+    network_id: str = ""
+    zone_count: int = 0
+    zones: list[ZoneContractResponse]
+    members: list[CommunalPreviewMember]
+
+
+@router.get(
+    "/communal-ids/{reference_id}/preview",
+    response_model=CommunalPreviewResponse,
+    summary="Public community preview",
+    description=(
+        "Unauthenticated view of a registered Communal ID: zone shapes and the "
+        "creator's name. Member locations are not included."
+    ),
+)
+async def preview_communal_id(
+    reference_id: str = Path(..., min_length=3, max_length=32),
+    db: Session = Depends(get_db),
+):
+    from app.services.member_service import list_communal_joined_members
+
+    normalized = normalize_reference_id(reference_id)
+    if not is_valid_reference_format(normalized):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Communal ID must be 3–32 characters (letters, numbers, hyphen, underscore).",
+        )
+    registry = next(
+        (
+            row
+            for row in list_public_communal_ids(db, None)
+            if row.get("reference_id") == normalized
+        ),
+        None,
+    )
+    if registry is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Communal ID {normalized} is not registered.",
+        )
+    matched = find_zones_by_communal_id(db, normalized)
+    seen: set[int] = set()
+    unique: list[Zone] = []
+    for zone in matched:
+        zid = int(zone.id)
+        if zid in seen:
+            continue
+        seen.add(zid)
+        unique.append(zone)
+    members = [
+        CommunalPreviewMember(id=str(row.get("id") or ""), name=str(row.get("name") or "Member"))
+        for row in list_communal_joined_members(db, normalized)
+        if str(row.get("id") or "").strip()
+    ]
+    return CommunalPreviewResponse(
+        reference_id=normalized,
+        creator_id=registry.get("creator_id"),
+        creator_name=registry.get("creator_name"),
+        creator_broadcast_name=registry.get("creator_broadcast_name"),
+        network_id=str(registry.get("network_id") or ""),
+        zone_count=int(registry.get("zone_count") or len(unique)),
+        zones=[
+            ZoneContractResponse.model_validate(row)
+            for row in _serialize_zones(db, unique)
+        ],
+        members=members,
+    )
+
+
 @router.post(
     "/validate-reference/public",
     response_model=ZoneReferenceValidateResponse,
