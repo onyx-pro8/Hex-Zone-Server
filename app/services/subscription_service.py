@@ -531,6 +531,7 @@ def create_checkout_session(
     billing_interval: str = "monthly",
     success_url: str | None = None,
     cancel_url: str | None = None,
+    verification_code: str | None = None,
 ) -> dict[str, Any]:
     if not caller_may_manage_billing(db, caller):
         raise HTTPException(
@@ -554,6 +555,12 @@ def create_checkout_session(
             detail="Select a paid plan to checkout.",
         )
     interval = "annual" if str(billing_interval).lower() == "annual" else "monthly"
+    from app.services.checkout_verification_service import (
+        assert_checkout_code,
+        consume_checkout_code,
+    )
+
+    assert_checkout_code(db, caller, verification_code or "")
     stripe = _stripe_client()
     sub = get_or_create_subscription_row(db, root)
 
@@ -603,6 +610,7 @@ def create_checkout_session(
             }
         },
     )
+    consume_checkout_code(db, caller)
     db.commit()
     return {
         "checkout_url": session["url"],

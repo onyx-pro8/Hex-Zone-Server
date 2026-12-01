@@ -8,6 +8,7 @@ from app.models.qr_registration import QRRegistration
 from app.models.registration_code import RegistrationCode
 from app.models.pending_signup import PendingSignup
 from app.models.password_reset import PasswordReset
+from app.models.checkout_email_verification import CheckoutEmailVerification
 from app.models.message import Message
 from app.models.member_location import MemberLocation
 from app.models.push_token import PushToken
@@ -46,6 +47,7 @@ __all__ = [
     "RegistrationCode",
     "PendingSignup",
     "PasswordReset",
+    "CheckoutEmailVerification",
     "Message",
     "MemberLocation",
     "PushToken",

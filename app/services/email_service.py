@@ -264,6 +264,29 @@ def send_signup_verification_email(*, to_email: str, code: str) -> dict[str, Any
     )
 
 
+def send_checkout_verification_email(*, to_email: str, code: str) -> dict[str, Any]:
+    """Send the 4-digit code required before a plan upgrade opens Stripe."""
+    ttl_minutes = max(1, int(settings.SIGNUP_CODE_TTL_SECONDS) // 60)
+    footer = (
+        f"This code expires in {ttl_minutes} minutes. "
+        "If you did not ask to change your plan, you can ignore this email."
+    )
+    plain = f"Your Hex Zone plan verification code is {code}.\n\n{footer}\n"
+    return _send_resend_email(
+        to_email=to_email,
+        subject="Confirm your Hex Zone plan change",
+        plain=plain,
+        html=_code_email_html(
+            heading="Confirm your plan change",
+            lead="Enter this code to continue to secure payment. Your plan does not change until payment succeeds.",
+            code=code,
+            footer=footer,
+        ),
+        code=code,
+        log_label="checkout verification",
+    )
+
+
 def send_password_reset_email(*, to_email: str, code: str) -> dict[str, Any]:
     """Send the 4-digit password reset code through Resend."""
     ttl_minutes = max(1, int(settings.SIGNUP_CODE_TTL_SECONDS) // 60)
