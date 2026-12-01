@@ -1740,6 +1740,14 @@ async def patch_put_guest_arrival_messages(
 ):
     owner = _require_zone_guest_arrival_messages_admin(db, current_user, zone_id)
     updates = body.model_dump(exclude_unset=True)
+    arrival_labels = {
+        "expected_arrival_message": "Expected arrival",
+        "unexpected_arrival_message": "Unexpected arrival",
+        "guest_pass_verified_message": "Guest pass verified",
+    }
+    before_row = guest_arrival_zone_messages_service.get_guest_arrival_zone_message_row(
+        db, zone_id
+    )
     if updates:
         guest_arrival_zone_messages_service.upsert_guest_arrival_zone_messages(
             db,
@@ -1748,6 +1756,21 @@ async def patch_put_guest_arrival_messages(
             acting_owner_id=owner.id,
         )
         db.commit()
+        from app.services.settings_change_notice import notify_settings_change
+
+        notify_settings_change(
+            db,
+            actor=owner,
+            area=f"Account settings · Arrival messages ({zone_id.strip()})",
+            changes=[
+                (
+                    arrival_labels.get(key, key),
+                    getattr(before_row, key, None) if before_row is not None else None,
+                    value,
+                )
+                for key, value in updates.items()
+            ],
+        )
     return _guest_arrival_messages_envelope_from_db(db, zone_id)
 
 

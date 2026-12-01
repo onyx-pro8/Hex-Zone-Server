@@ -1500,6 +1500,13 @@ async def put_my_settings(
     owner: Owner = Depends(require_auth),
     db: Session = Depends(get_db),
 ):
+    before_quick = _load_quick_messages(db, owner.id)
+    before_welcome = owner.member_join_welcome
+    before_broadcast = owner.broadcast_name
+    before_address = owner.address
+    before_webhook = owner.sn_webhook
+    before_period = owner.sn_periodical_check_sec
+    before_hid = owner.sn_hid
     owner.broadcast_name = (payload.broadcast_name or "").strip()
 
     formatted_address = (payload.address or "").strip()
@@ -1549,5 +1556,27 @@ async def put_my_settings(
 
     db.commit()
     db.refresh(owner)
+    after_quick = _load_quick_messages(db, owner.id)
+    changes: list[tuple[str, object, object]] = [
+        ("Broadcast name", before_broadcast, owner.broadcast_name),
+        ("Address", before_address, owner.address),
+        ("Webhook", before_webhook, owner.sn_webhook),
+        ("Periodical check", before_period, owner.sn_periodical_check_sec),
+        ("Smart-home hub", before_hid, owner.sn_hid),
+    ]
+    if "member_join_welcome" in payload.model_fields_set:
+        changes.append(("Member welcome", before_welcome, owner.member_join_welcome))
+    quick_keys = set(before_quick) | set(after_quick)
+    for key in sorted(quick_keys):
+        label = f"Quick alert · {str(key).replace('_', ' ').title()}"
+        changes.append((label, before_quick.get(key, ""), after_quick.get(key, "")))
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=owner,
+        area="User settings and account settings",
+        changes=changes,
+    )
     model = _owner_to_settings_model(owner, db)
     return success_response(model.model_dump(by_alias=True))

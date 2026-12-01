@@ -448,6 +448,11 @@ async def set_platform_staff_role(
     if not target:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
     requested = str(payload.role or "").strip().lower().replace("-", "_").replace(" ", "_")
+    from app.services.account_type_policy import is_technical_support
+
+    previous_permission = (
+        "Technical Support" if is_technical_support(target) else "No extra permission"
+    )
     if requested == "technical_support":
         updated = grant_technical_support(db, caller, target)
     elif requested == "none":
@@ -457,6 +462,22 @@ async def set_platform_staff_role(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="role must be technical_support or none",
         )
+    from app.services.account_type_policy import is_technical_support as _is_staff
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=caller,
+        account=updated,
+        area="Account settings · Permission",
+        changes=[
+            (
+                "Permission",
+                previous_permission,
+                "Technical Support" if _is_staff(updated) else "No extra permission",
+            )
+        ],
+    )
     return OwnerListResponse.model_validate(updated)
 
 
@@ -704,6 +725,20 @@ async def update_owner(
                 detail="Not authorized to update this owner",
             )
 
+    target = owner_crud.get_owner(db, owner_id)
+    profile_fields = {
+        "first_name": "First name",
+        "last_name": "Last name",
+        "email": "Email",
+        "username": "Username",
+    }
+    sent = owner_update.model_dump(exclude_unset=True)
+    before_profile = {
+        key: getattr(target, key, None) if target is not None else None
+        for key in profile_fields
+        if key in sent
+    }
+    before_avatar = bool(str(getattr(target, "avatar_url", "") or "").strip()) if target else False
     updated_owner = owner_crud.update_owner(db, owner_id, owner_update)
     if not updated_owner:
         raise HTTPException(
@@ -712,6 +747,28 @@ async def update_owner(
         )
     
     db.commit()
+    profile_changes: list[tuple[str, object, object]] = [
+        (label, before_profile.get(key), getattr(updated_owner, key, None))
+        for key, label in profile_fields.items()
+        if key in sent
+    ]
+    if "avatar_url" in sent:
+        profile_changes.append(
+            (
+                "Profile photo",
+                "Set" if before_avatar else "(empty)",
+                "Set" if str(updated_owner.avatar_url or "").strip() else "(empty)",
+            )
+        )
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=caller,
+        account=updated_owner,
+        area="User settings · Profile",
+        changes=profile_changes,
+    )
     return OwnerResponse.model_validate(_normalize_owner_name(updated_owner))
 
 

@@ -712,6 +712,8 @@ def apply_checkout_completed(db: Session, session_obj: Any) -> Owner | None:
     if not root:
         return None
     sub = get_or_create_subscription_row(db, root)
+    previous_plan = sub.plan_key
+    previous_interval = sub.billing_interval
     customer = _session_get(session_obj, "customer")
     subscription_id = _session_get(session_obj, "subscription")
     if customer:
@@ -724,6 +726,17 @@ def apply_checkout_completed(db: Session, session_obj: Any) -> Owner | None:
     _apply_plan_to_owner(db, root, plan_key)
     db.commit()
     db.refresh(root)
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=root,
+        area="User settings · Subscription",
+        changes=[
+            ("Plan", previous_plan, plan_key),
+            ("Billing", previous_interval, interval),
+        ],
+    )
     logger.info(
         "Applied Stripe checkout for owner=%s plan_key=%s account_type=%s role=%s",
         root.id,

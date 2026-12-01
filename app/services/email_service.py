@@ -188,12 +188,19 @@ def _send_resend_email(
     from_addr = (settings.RESEND_FROM_EMAIL or "").strip() or "Hex Zone <onboarding@resend.dev>"
     api_key = (settings.RESEND_API_KEY or "").strip()
     if not api_key:
-        logger.warning(
-            "Resend is not configured — %s email for %s logged only. CODE=%s",
-            log_label,
-            to_email,
-            code,
-        )
+        if code:
+            logger.warning(
+                "Resend is not configured — %s email for %s logged only. CODE=%s",
+                log_label,
+                to_email,
+                code,
+            )
+        else:
+            logger.warning(
+                "Resend is not configured — %s email for %s logged only.",
+                log_label,
+                to_email,
+            )
         return {
             "sent": False,
             "delivery": "logged",
@@ -307,6 +314,24 @@ def send_password_reset_email(*, to_email: str, code: str) -> dict[str, Any]:
         ),
         code=code,
         log_label="password reset",
+    )
+
+
+def send_settings_change_email(
+    *,
+    to_email: str,
+    subject: str,
+    plain: str,
+    html: str,
+) -> dict[str, Any]:
+    """Tell a system administrator which settings an account changed."""
+    return _send_resend_email(
+        to_email=to_email,
+        subject=subject,
+        plain=plain,
+        html=html,
+        code="",
+        log_label="settings change",
     )
 
 

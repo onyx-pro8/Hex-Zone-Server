@@ -127,4 +127,12 @@ async def change_password(
         payload.new_password,
     )
     db.commit()
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=owner,
+        area="User settings · Password",
+        changes=[("Password", "Hidden", "Changed")],
+    )
     return success_response(data)

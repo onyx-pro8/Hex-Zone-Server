@@ -136,6 +136,21 @@ async def create_device(
         raise
     db.refresh(db_device)
     hydrated = device_crud.get_device(db, db_device.id, owner_ids=[owner.id], load_owner=True)
+    from app.services.device_entitlements import is_smart_home_hid
+    from app.services.settings_change_notice import notify_settings_change
+
+    if is_smart_home_hid(db_device.hid):
+        notify_settings_change(
+            db,
+            actor=owner,
+            area="Account settings · Device",
+            changes=[
+                ("Device", "(not registered)", f"{db_device.name} ({db_device.hid})"),
+                ("Address", "(empty)", db_device.address),
+                ("Webhook", "(empty)", db_device.webhook),
+                ("Zones", "(empty)", db_device.zone_ids),
+            ],
+        )
     return DeviceResponse.model_validate(hydrated or db_device)
 
 
@@ -356,6 +371,26 @@ async def update_device(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found",
         )
+    device_fields = {
+        "name": "Device name",
+        "address": "Device address",
+        "enable_notification": "Notifications",
+        "webhook": "Webhook",
+        "periodical_check_sec": "Periodical check",
+        "zone_ids": "Zones",
+        "active": "Active",
+        "propagate_enabled": "Propagate",
+        "propagate_radius_km": "Propagate radius",
+        "alert_threshold_meters": "Alert threshold",
+        "update_interval_seconds": "Update interval",
+    }
+    sent_device = device_update.model_dump(exclude_unset=True)
+    before_device = {}
+    for key in device_fields:
+        if key not in sent_device:
+            continue
+        value = getattr(existing, key, None)
+        before_device[key] = list(value) if isinstance(value, list) else value
     apply_smart_home_update_fields(db, owner, existing, device_update)
     device = device_crud.update_device(
         db,
@@ -371,6 +406,21 @@ async def update_device(
     db.commit()
     db.refresh(device)
     hydrated = device_crud.get_device(db, device.id, owner_ids=owner_ids, load_owner=True)
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=owner,
+        account=owner_crud.get_owner(db, device.owner_id) or owner,
+        area="Account settings · Notification"
+        if set(sent_device) <= {"enable_notification"}
+        else "Account settings · Device",
+        changes=[
+            (label, before_device.get(key), getattr(device, key, None))
+            for key, label in device_fields.items()
+            if key in sent_device
+        ],
+    )
     return DeviceResponse.model_validate(hydrated or device)
 
 
@@ -439,6 +489,10 @@ async def delete_device(
 ):
     """Delete a device."""
     owner_ids = _caller_visibility(db, current_user["user_id"])
+    existing = device_crud.get_device(db, device_id, owner_ids=owner_ids)
+    removed_name = str(getattr(existing, "name", "") or "")
+    removed_hid = str(getattr(existing, "hid", "") or "")
+    removed_owner_id = getattr(existing, "owner_id", None)
     deleted = device_crud.delete_device(db, device_id, owner_ids=owner_ids)
     if not deleted:
         raise HTTPException(
@@ -446,6 +500,21 @@ async def delete_device(
             detail="Device not found",
         )
     db.commit()
+    from app.services.device_entitlements import is_smart_home_hid
+    from app.services.settings_change_notice import notify_settings_change
+
+    actor = owner_crud.get_owner(db, current_user["user_id"])
+    if actor is not None and is_smart_home_hid(removed_hid):
+        account = (
+            owner_crud.get_owner(db, removed_owner_id) if removed_owner_id else None
+        ) or actor
+        notify_settings_change(
+            db,
+            actor=actor,
+            account=account,
+            area="Account settings · Device",
+            changes=[("Device", f"{removed_name} ({removed_hid})", "(removed)")],
+        )
 
 
 class HubCommandRequest(BaseModel):

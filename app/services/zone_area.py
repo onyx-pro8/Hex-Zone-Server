@@ -209,12 +209,43 @@ def set_limits(db: Session, caller: Owner, *, rules: list[dict[str, Any]]) -> di
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the system administrator can set zone size limits.",
         )
+    before = list_rules(db)
     cleaned = [_clean_rule(item) for item in rules]
     row = get_limits(db)
     row.rules = cleaned
     db.commit()
     db.refresh(row)
-    return {"rules": list_rules(db)}
+    updated = list_rules(db)
+
+    def _limit_text(rule: dict[str, Any]) -> str:
+        return (
+            f"each zone {rule.get('each_zone_m2')} {rule.get('each_unit') or 'km2'}, "
+            f"total {rule.get('total_m2')} {rule.get('total_unit') or 'km2'}"
+        )
+
+    before_by_key = {
+        (str(item.get("account_type")), str(item.get("role"))): _limit_text(item)
+        for item in before
+    }
+    from app.services.settings_change_notice import notify_settings_change
+
+    notify_settings_change(
+        db,
+        actor=caller,
+        area="Account settings · Zone size limit",
+        changes=[
+            (
+                f"{item.get('account_type')} · {item.get('role')}",
+                before_by_key.get(
+                    (str(item.get("account_type")), str(item.get("role"))),
+                    "(empty)",
+                ),
+                _limit_text(item),
+            )
+            for item in updated
+        ],
+    )
+    return {"rules": updated}
 
 
 def _rule_for_owner(db: Session, owner: Owner) -> dict[str, Any]:
