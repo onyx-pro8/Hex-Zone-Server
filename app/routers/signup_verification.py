@@ -76,4 +76,10 @@ async def confirm_signup_verification(
         payload.code,
     )
     db.commit()
+    from app.services.email_service import deliver_registration_welcome
+
+    deliver_registration_welcome(
+        to_email=str(data.get("email") or payload.email),
+        first_name=str(data.get("first_name") or ""),
+    )
     return success_response(data)

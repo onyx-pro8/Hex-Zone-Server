@@ -147,6 +147,13 @@ async def register_owner(
     db_owner = owner_crud.create_owner(db, owner, api_key=preallocated_api_key)
     db.commit()
 
+    from app.services.email_service import deliver_registration_welcome
+
+    deliver_registration_welcome(
+        to_email=str(db_owner.email or ""),
+        first_name=str(db_owner.first_name or ""),
+    )
+
     if owner.role == OwnerRoleEnum.USER:
         await notify_members_of_new_join(db, db_owner)
 

@@ -169,3 +169,21 @@ async def test_http_verification_flow(test_db, override_get_db, captured_codes):
         )
         assert confirmed.status_code == 201, confirmed.text
         assert confirmed.json()["data"]["email"] == body["email"]
+
+
+def test_welcome_email_uses_the_new_account_name(monkeypatch):
+    from app.services.email_service import send_registration_welcome_email
+
+    sent: dict[str, str] = {}
+
+    def _send(**kwargs):
+        sent.update(kwargs)
+        return {"sent": True, "delivery": "resend", "reason": None}
+
+    monkeypatch.setattr("app.services.email_service._send_resend_email", _send)
+    result = send_registration_welcome_email(to_email="avery@example.com", first_name="Avery")
+    assert result["sent"] is True
+    assert sent["to_email"] == "avery@example.com"
+    assert sent["subject"] == "Welcome to Safe Zone Patrol"
+    assert "Hello Avery" in sent["plain"]
+    assert "password" not in sent["plain"].lower()
