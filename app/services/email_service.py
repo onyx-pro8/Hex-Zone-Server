@@ -1,6 +1,7 @@
 """Outbound email delivery for registration and onboarding flows."""
 from __future__ import annotations
 
+import html
 import logging
 import smtplib
 from email.message import EmailMessage
@@ -315,6 +316,57 @@ def send_password_reset_email(*, to_email: str, code: str) -> dict[str, Any]:
         code=code,
         log_label="password reset",
     )
+
+
+def send_registration_welcome_email(*, to_email: str, first_name: str) -> dict[str, Any]:
+    """Welcome email after an account is created. Never include the password."""
+    name = (first_name or "").strip() or "there"
+    safe_name = html.escape(name)
+    footer = "If you did not create this account, you can ignore this email."
+    plain = (
+        f"Hello {name},\n\n"
+        "Welcome to Safe Zone Patrol. Your account is ready.\n\n"
+        "Sign in with this email address to set up your zone, join a community, "
+        "and stay connected with the people around you.\n\n"
+        f"{footer}\n"
+    )
+    body_html = f"""<!DOCTYPE html>
+<html lang="en">
+<body style="font-family:system-ui,sans-serif;background:#0B0E11;color:#e2e8f0;padding:24px;">
+  <div style="max-width:560px;margin:0 auto;background:#151a20;border:1px solid #334155;border-radius:8px;padding:24px;">
+    <h1 style="color:#00E5D1;font-size:20px;margin:0 0 12px;">Welcome to Safe Zone Patrol</h1>
+    <p style="margin:0 0 12px;">Hello {safe_name},</p>
+    <p style="color:#94a3b8;margin:0 0 12px;">Your account is ready. Sign in with this email address to set up your zone, join a community, and stay connected with the people around you.</p>
+    <p style="color:#94a3b8;font-size:14px;margin:0;">{footer}</p>
+  </div>
+</body>
+</html>"""
+    return _send_resend_email(
+        to_email=to_email,
+        subject="Welcome to Safe Zone Patrol",
+        plain=plain,
+        html=body_html,
+        code="",
+        log_label="registration welcome",
+    )
+
+
+def deliver_registration_welcome(*, to_email: str, first_name: str) -> None:
+    """Send the welcome email without failing the registration that just succeeded."""
+    email = str(to_email or "").strip()
+    if not email:
+        return
+    try:
+        result = send_registration_welcome_email(to_email=email, first_name=first_name)
+    except Exception:
+        logger.exception("Welcome email failed for %s", email)
+        return
+    if not result.get("sent") and result.get("delivery") not in {"logged", "resend"}:
+        logger.warning(
+            "Welcome email was not delivered to %s (%s)",
+            email,
+            result.get("reason"),
+        )
 
 
 def send_settings_change_email(
