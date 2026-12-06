@@ -1843,7 +1843,9 @@ def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
     summary="Join a public Communal ID",
     description=(
         "Subscribe the signed-in account to a registered Communal ID. "
-        "The first join returns the member welcome message."
+        "Each Communal ID the account joins for the first time returns that "
+        "community's welcome message, even when the account already belongs "
+        "to other communities."
     ),
 )
 async def join_communal_id(
@@ -1851,8 +1853,6 @@ async def join_communal_id(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    from app.services.member_join_welcome_service import notify_members_of_new_join
-
     owner = owner_crud.get_owner(db, current_user["user_id"])
     if not owner:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
@@ -1876,18 +1876,13 @@ async def join_communal_id(
             already_joined=True,
             welcome_message=None,
         )
-    welcome = await notify_members_of_new_join(db, owner)
-    if not welcome:
-        welcome = _communal_welcome_text(db, owner, normalized)
-    else:
-        broadcast = (getattr(owner, "broadcast_name", None) or "").strip()
-        legal = f"{getattr(owner, 'first_name', '') or ''} {getattr(owner, 'last_name', '') or ''}".strip()
-        if broadcast and legal and broadcast != legal:
-            welcome = welcome.replace(legal, broadcast)
+    # Joining a community does not join the account's own network, so the
+    # welcome always comes from the community being joined: its creator's
+    # template and network name. The network-join broadcast is not sent here.
     return CommunalJoinResponse(
         communal_id=normalized,
         already_joined=False,
-        welcome_message=welcome,
+        welcome_message=_communal_welcome_text(db, owner, normalized),
     )
 
 
