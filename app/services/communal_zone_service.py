@@ -658,6 +658,121 @@ def owner_has_joined_communal(db: Session, owner, reference_id: str) -> bool:
     return bool(normalized) and normalized in list_joined_communal_ids(db, owner)
 
 
+@dataclass(frozen=True)
+class JoinedCommunitySlot:
+    """One joined community as it stands against the account's zone limit."""
+
+    reference_id: str
+    counts_toward_limit: bool
+    is_primary_slot: bool = False
+
+
+def _communal_copy_sources(db: Session, owner) -> set[str]:
+    """Communal IDs this account already holds as its own calculated primary zone."""
+    rows = (
+        db.query(Zone.parameters)
+        .filter(Zone.creator_id == int(owner.id), Zone.active.is_(True))
+        .all()
+    )
+    sources: set[str] = set()
+    for (params,) in rows:
+        config = params.get("config") if isinstance(params, dict) else None
+        if not isinstance(config, dict) or not config.get("is_communal_primary"):
+            continue
+        source = normalize_reference_id(config.get("sourced_from_communal_id") or "")
+        if source:
+            sources.add(source)
+    return sources
+
+
+def _is_solo_individual(owner) -> bool:
+    from app.services.access_policy import account_root_id
+
+    account = getattr(getattr(owner, "account_type", None), "value", "")
+    if str(account or "").strip().lower() != "exclusive":
+        return False
+    return int(account_root_id(owner)) == int(owner.id)
+
+
+def _community_is_own(row, owner) -> bool:
+    """True for communities minted by this account or its own network."""
+    if int(getattr(row, "creator_id", 0) or 0) == int(owner.id):
+        return True
+    own_network = str(getattr(owner, "zone_id", None) or "").strip()
+    return bool(own_network) and str(getattr(row, "network_id", "") or "").strip() == own_network
+
+
+def list_joined_community_slots(db: Session, owner) -> list[JoinedCommunitySlot]:
+    """Communities this account joined, in join order, as zone slots.
+
+    Each community joined from another network uses one zone slot, however many
+    zones it has. Left out: unregistered (legacy) IDs, communities minted by the
+    account or its own network (those zones are already the network's own), and
+    a community the account already holds as its calculated primary zone (that
+    zone is counted instead). A Solo Individual without a calculated primary
+    takes their first community as the primary, which uses no secondary slot.
+    """
+    from app.models import CommunalIdRegistry
+
+    if db is None or getattr(owner, "id", None) is None:
+        return []
+    joined = list_joined_communal_ids(db, owner)
+    if not joined:
+        return []
+    registry = {
+        normalize_reference_id(row.reference_id): row
+        for row in db.query(CommunalIdRegistry)
+        .filter(CommunalIdRegistry.reference_id.in_(joined))
+        .all()
+    }
+    copies = _communal_copy_sources(db, owner)
+    primary_free = _is_solo_individual(owner) and not copies
+    slots: list[JoinedCommunitySlot] = []
+    for reference_id in joined:
+        row = registry.get(reference_id)
+        if row is None or reference_id in copies or _community_is_own(row, owner):
+            continue
+        if primary_free:
+            primary_free = False
+            slots.append(
+                JoinedCommunitySlot(
+                    reference_id, counts_toward_limit=False, is_primary_slot=True
+                )
+            )
+            continue
+        slots.append(JoinedCommunitySlot(reference_id, counts_toward_limit=True))
+    return slots
+
+
+def count_joined_communities_for_quota(db: Session, owner) -> int:
+    return sum(
+        1 for slot in list_joined_community_slots(db, owner) if slot.counts_toward_limit
+    )
+
+
+def community_join_uses_zone_slot(db: Session, owner, reference_id: str) -> bool:
+    """True when joining this community would take one more zone slot."""
+    from app.models import CommunalIdRegistry
+
+    normalized = normalize_reference_id(reference_id)
+    if not normalized or owner_has_joined_communal(db, owner, normalized):
+        return False
+    row = (
+        db.query(CommunalIdRegistry)
+        .filter(CommunalIdRegistry.reference_id == normalized)
+        .first()
+    )
+    if row is None or _community_is_own(row, owner):
+        return False
+    copies = _communal_copy_sources(db, owner)
+    if normalized in copies:
+        return False
+    if _is_solo_individual(owner) and not copies:
+        # The first community is a Solo Individual's primary.
+        return any(slot.is_primary_slot for slot in list_joined_community_slots(db, owner))
+    return True
+
+
 def add_communal_membership(db: Session, owner, reference_id: str) -> bool:
     """Record a join without dropping the account's other communities.
 

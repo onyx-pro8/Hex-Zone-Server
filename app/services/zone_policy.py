@@ -52,6 +52,9 @@ class ZoneCapabilities:
     member_secondary_limit: int = 1
     can_create_primary: bool = False
     can_create_secondary: bool = False
+    # Zones the user created, and joined communities (1 slot each) in the total.
+    own_zone_count: int = 0
+    joined_community_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -68,6 +71,8 @@ class ZoneCapabilities:
             "member_secondary_limit": self.member_secondary_limit,
             "can_create_primary": self.can_create_primary,
             "can_create_secondary": self.can_create_secondary,
+            "own_zone_count": self.own_zone_count,
+            "joined_community_count": self.joined_community_count,
         }
 
 
@@ -184,6 +189,38 @@ def next_zone_is_primary_for(owner: Owner, admin_primary_count: int) -> bool:
 
 
 def build_capabilities(
+    role: str,
+    *,
+    total_zones: int,
+    admin_primary_count: int,
+    account_type: str | None = None,
+    is_invited_member: bool = False,
+    joined_communities: int = 0,
+) -> ZoneCapabilities:
+    """Capabilities for ``total_zones`` own zones plus ``joined_communities``.
+
+    Each joined community uses one zone slot, so it counts toward the same
+    total as the zones the user created.
+    """
+    joined = max(0, int(joined_communities))
+    caps = _build_capabilities_for_total(
+        role,
+        total_zones=total_zones + joined,
+        admin_primary_count=admin_primary_count,
+        account_type=account_type,
+        is_invited_member=is_invited_member,
+    )
+    caps.own_zone_count = max(0, int(total_zones))
+    caps.joined_community_count = joined
+    if caps.reason and joined:
+        caps.reason = (
+            f"{caps.reason} Each community you joined counts as 1 zone "
+            f"({joined} joined)."
+        )
+    return caps
+
+
+def _build_capabilities_for_total(
     role: str,
     *,
     total_zones: int,
@@ -368,6 +405,12 @@ def prepare_create_zone_policy(db: Session, owner: Owner) -> ZoneCapabilities:
     root_id = account_root_id(owner)
     lock_account_for_zone_policy(db, root_id)
     lock_creator_for_zone_policy(db, owner.id)
+    return capabilities_for_owner(db, owner)
+
+
+def capabilities_for_owner(db: Session, owner: Owner) -> ZoneCapabilities:
+    from app.services.communal_zone_service import count_joined_communities_for_quota
+
     invited = owner_is_invited_member(owner)
     account_key = str(owner.account_type.value or "").strip().lower()
     # Solo Individuals: Communal-sourced primary does not consume secondary quota.
@@ -382,23 +425,7 @@ def prepare_create_zone_policy(db: Session, owner: Owner) -> ZoneCapabilities:
         admin_primary_count=admin_primary,
         account_type=owner.account_type.value,
         is_invited_member=invited,
-    )
-
-
-def capabilities_for_owner(db: Session, owner: Owner) -> ZoneCapabilities:
-    invited = owner_is_invited_member(owner)
-    account_key = str(owner.account_type.value or "").strip().lower()
-    if account_key == "exclusive" and not invited:
-        total = count_secondary_zones_for_creator(db, owner.id)
-    else:
-        total = count_zones_for_creator(db, owner.id)
-    admin_primary = admin_primary_count_for_account(db, owner)
-    return build_capabilities(
-        owner.role.value,
-        total_zones=total,
-        admin_primary_count=admin_primary,
-        account_type=owner.account_type.value,
-        is_invited_member=invited,
+        joined_communities=count_joined_communities_for_quota(db, owner),
     )
 
 

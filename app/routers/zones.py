@@ -29,6 +29,8 @@ from app.services.communal_zone_service import (
     normalize_reference_id,
     register_communal_id,
     add_communal_membership,
+    community_join_uses_zone_slot,
+    list_joined_community_slots,
     registry_communal_id_taken,
     resolution_to_response_payload as communal_resolution_to_response_payload,
     resolve_communal_reference,
@@ -51,6 +53,7 @@ from app.services.zone_policy import (
     ensure_zone_delete_allowed,
     ensure_zone_edit_allowed,
     list_zones_visibility_filter,
+    lock_creator_for_zone_policy,
     normalize_zone_name,
     apply_zone_tier_on_update,
     prepare_create_zone_policy,
@@ -393,6 +396,8 @@ class ZoneCapabilitiesResponse(BaseModel):
     member_secondary_limit: int = 1
     can_create_primary: bool = False
     can_create_secondary: bool = False
+    own_zone_count: int = 0
+    joined_community_count: int = 0
 
 
 class _DynamicResolvedCenter(BaseModel):
@@ -1867,6 +1872,21 @@ async def join_communal_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Communal ID {normalized} is not registered.",
         )
+    if community_join_uses_zone_slot(db, owner, normalized):
+        lock_creator_for_zone_policy(db, int(owner.id))
+        caps = capabilities_for_owner(db, owner)
+        if not caps.can_create_zone:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error_code": "COMMUNITY_JOIN_ZONE_LIMIT",
+                    "message": (
+                        f"Zone limit reached: all {caps.max_total} of your zone "
+                        "slots are in use, and each community you join counts "
+                        f"as 1 zone. Delete one of your zones to join {normalized}."
+                    ),
+                },
+            )
     is_new = add_communal_membership(db, owner, normalized)
     db.commit()
     db.refresh(owner)
@@ -1884,6 +1904,80 @@ async def join_communal_id(
         already_joined=False,
         welcome_message=_communal_welcome_text(db, owner, normalized),
     )
+
+
+class JoinedCommunityResponse(BaseModel):
+    communal_id: str
+    counts_toward_limit: bool
+    is_primary_slot: bool = False
+    network_id: Optional[str] = None
+    creator_name: Optional[str] = None
+    zone_count: int = 0
+    zones: list[ZoneContractResponse] = Field(default_factory=list)
+
+
+@router.get(
+    "/joined-communities",
+    response_model=list[JoinedCommunityResponse],
+    summary="Communities the caller joined, with their zones",
+    description=(
+        "Each community joined from another network uses one zone slot, however "
+        "many zones it has (`counts_toward_limit`). A Solo Individual's first "
+        "community is their primary (`is_primary_slot`) and uses no slot. "
+        "Communities from the caller's own network, and a community already "
+        "held as the caller's calculated primary zone, are left out. "
+        "Zones are view-only (`shared_via_communal`)."
+    ),
+)
+async def list_joined_communities(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.models import CommunalIdRegistry
+
+    owner = owner_crud.get_owner(db, current_user["user_id"])
+    if not owner:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
+    slots = list_joined_community_slots(db, owner)
+    if not slots:
+        return []
+    registry = {
+        normalize_reference_id(row.reference_id): row
+        for row in db.query(CommunalIdRegistry)
+        .filter(CommunalIdRegistry.reference_id.in_([slot.reference_id for slot in slots]))
+        .all()
+    }
+    out: list[JoinedCommunityResponse] = []
+    for slot in slots:
+        seen: set[int] = set()
+        zones: list[Zone] = []
+        for zone in find_zones_by_communal_id(db, slot.reference_id):
+            if int(zone.id) in seen:
+                continue
+            seen.add(int(zone.id))
+            zones.append(zone)
+        row = registry.get(slot.reference_id)
+        creator = db.get(Owner, int(row.creator_id)) if row is not None else None
+        creator_name = None
+        if creator is not None:
+            creator_name = (getattr(creator, "broadcast_name", None) or "").strip() or (
+                f"{creator.first_name or ''} {creator.last_name or ''}".strip() or None
+            )
+        out.append(
+            JoinedCommunityResponse(
+                communal_id=slot.reference_id,
+                counts_toward_limit=slot.counts_toward_limit,
+                is_primary_slot=slot.is_primary_slot,
+                network_id=(row.network_id if row is not None else None),
+                creator_name=creator_name,
+                zone_count=len(zones),
+                zones=[
+                    ZoneContractResponse.model_validate(item)
+                    for item in _serialize_zones(db, zones, shared_ids=seen)
+                ],
+            )
+        )
+    return out
 
 
 @router.get(
