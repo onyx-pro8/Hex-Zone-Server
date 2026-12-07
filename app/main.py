@@ -13,6 +13,7 @@ from app.routers import (
     app_links,
     devices,
     guest,
+    mdtms,
     message_feature,
     messages,
     owners,
@@ -456,6 +457,7 @@ app.include_router(subscription.router)
 app.include_router(contract_router)
 app.include_router(signup_verification_router)
 app.include_router(password_reset_router)
+app.include_router(mdtms.router)
 app.include_router(websocket_router)
 
 

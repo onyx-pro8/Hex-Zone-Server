@@ -82,6 +82,15 @@ class Settings(BaseSettings):
     GUEST_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     GUEST_ACCESS_GUEST_SESSION_MAX_PER_MINUTE: int = 30
 
+    # MDTMS (Multi-Driver Transport Management System) sign-in with Safe Zone Patrol.
+    # MDTMS_CLIENT_SECRET must match SZP_CLIENT_SECRET on the MDTMS server; when empty the
+    # /mdtms endpoints answer 503. MDTMS_REDIRECT_URIS is a comma-separated allow-list of
+    # exact callback URLs, e.g. https://mdtms.example.com/auth/szp/callback
+    MDTMS_CLIENT_ID: str = "mdtms"
+    MDTMS_CLIENT_SECRET: str = ""
+    MDTMS_REDIRECT_URIS: str = ""
+    MDTMS_CODE_TTL_SECONDS: int = 120
+
     # H3
     H3_DEFAULT_RESOLUTION: int = 13
     H3_MIN_RESOLUTION: int = 0
