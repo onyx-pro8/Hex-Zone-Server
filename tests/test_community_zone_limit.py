@@ -249,3 +249,71 @@ async def test_own_network_community_does_not_use_a_slot(db):
     assert joined.status_code == 200, joined.text
     assert caps["joined_community_count"] == 0
     assert caps["own_zone_count"] == 3
+
+
+async def _leave(client, owner, name):
+    return await client.post(f"/zones/communal-ids/COMM-{name}/leave", headers=_auth(owner))
+
+
+@pytest.mark.asyncio
+async def test_leaving_frees_the_slot_so_another_community_can_be_joined(db):
+    _communities(db, "ONE", "TWO")
+    admin = _owner(db, first="Admin", zone_id="NET-HOME")
+    _zone(db, admin, name="Home", is_primary=True)
+    _zone(db, admin, name="Yard")
+
+    async with _client() as client:
+        assert (await _join(client, admin, "ONE")).status_code == 200
+        assert (await _join(client, admin, "TWO")).status_code == 409
+        left = await _leave(client, admin, "ONE")
+        caps = await _caps(client, admin)
+        joined_two = await _join(client, admin, "TWO")
+        listed = await client.get("/zones/joined-communities", headers=_auth(admin))
+
+    assert left.status_code == 200, left.text
+    assert left.json() == {"communal_id": "COMM-ONE", "left": True}
+    assert caps["joined_community_count"] == 0
+    assert caps["remaining_total"] == 1
+    assert joined_two.status_code == 200, joined_two.text
+    assert [row["communal_id"] for row in listed.json()] == ["COMM-TWO"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_main_community_hands_over_to_the_next_one(db):
+    _communities(db, "ONE", "TWO")
+    member = _owner(db, first="Member", zone_id="NET-HOME")
+
+    async with _client() as client:
+        await _join(client, member, "ONE")
+        await _join(client, member, "TWO")
+        await _leave(client, member, "ONE")
+        again = await _leave(client, member, "ONE")
+        members_one = await client.get("/zones/communal-ids/COMM-ONE/members", headers=_auth(member))
+
+    db.refresh(member)
+    assert member.communal_id == "COMM-TWO"
+    assert again.json() == {"communal_id": "COMM-ONE", "left": False}
+    assert [row["id"] for row in members_one.json()] == []
+
+
+@pytest.mark.asyncio
+async def test_signup_primary_community_cannot_be_left(db):
+    _communities(db, "ONE")
+    solo = _owner(db, first="Solo", zone_id="NET-SOLO", account_type=AccountType.EXCLUSIVE)
+    solo.communal_id = "COMM-ONE"
+    db.commit()
+    _zone(
+        db,
+        solo,
+        name="ONE hall",
+        is_primary=True,
+        config={"is_communal_primary": True, "sourced_from_communal_id": "COMM-ONE"},
+    )
+
+    async with _client() as client:
+        refused = await _leave(client, solo, "ONE")
+
+    db.refresh(solo)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error_code"] == "COMMUNITY_IS_PRIMARY_ZONE"
+    assert solo.communal_id == "COMM-ONE"

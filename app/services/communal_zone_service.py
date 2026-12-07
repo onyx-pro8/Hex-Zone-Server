@@ -805,6 +805,43 @@ def add_communal_membership(db: Session, owner, reference_id: str) -> bool:
     return not already
 
 
+def community_is_held_as_primary_zone(db: Session, owner, reference_id: str) -> bool:
+    """True when the account holds this community as its calculated primary zone."""
+    normalized = normalize_reference_id(reference_id)
+    return bool(normalized) and normalized in _communal_copy_sources(db, owner)
+
+
+def remove_communal_membership(db: Session, owner, reference_id: str) -> bool:
+    """Leave a community. Returns True when the account had joined it.
+
+    When it was the account's main Communal ID, the earliest remaining joined
+    community takes its place (or none is left).
+    """
+    from app.models import CommunalMembership
+
+    normalized = normalize_reference_id(reference_id)
+    if not normalized or not owner_has_joined_communal(db, owner, normalized):
+        return False
+    (
+        db.query(CommunalMembership)
+        .filter(
+            CommunalMembership.owner_id == int(owner.id),
+            CommunalMembership.reference_id == normalized,
+        )
+        .delete(synchronize_session=False)
+    )
+    if normalize_reference_id(getattr(owner, "communal_id", None) or "") == normalized:
+        remaining = (
+            db.query(CommunalMembership.reference_id)
+            .filter(CommunalMembership.owner_id == int(owner.id))
+            .order_by(CommunalMembership.created_at.asc(), CommunalMembership.id.asc())
+            .first()
+        )
+        owner.communal_id = normalize_reference_id(remaining[0]) if remaining else None
+    db.flush()
+    return True
+
+
 def assign_owner_communal_id(db: Session, owner) -> str:
     """No-op: Individuals/members are no longer issued Communal IDs.
 

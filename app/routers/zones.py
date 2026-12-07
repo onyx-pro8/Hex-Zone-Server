@@ -29,8 +29,10 @@ from app.services.communal_zone_service import (
     normalize_reference_id,
     register_communal_id,
     add_communal_membership,
+    community_is_held_as_primary_zone,
     community_join_uses_zone_slot,
     list_joined_community_slots,
+    remove_communal_membership,
     registry_communal_id_taken,
     resolution_to_response_payload as communal_resolution_to_response_payload,
     resolve_communal_reference,
@@ -1904,6 +1906,52 @@ async def join_communal_id(
         already_joined=False,
         welcome_message=_communal_welcome_text(db, owner, normalized),
     )
+
+
+class CommunalLeaveResponse(BaseModel):
+    communal_id: str
+    left: bool
+
+
+@router.post(
+    "/communal-ids/{reference_id}/leave",
+    response_model=CommunalLeaveResponse,
+    summary="Leave a joined Communal ID",
+    description=(
+        "Remove the signed-in account from a community it joined, which frees "
+        "the zone slot the community used. `left` is false when the account had "
+        "not joined it. A community held as the account's calculated primary "
+        "zone (chosen at sign-up) cannot be left here."
+    ),
+)
+async def leave_communal_id(
+    reference_id: str = Path(..., min_length=3, max_length=32),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    owner = owner_crud.get_owner(db, current_user["user_id"])
+    if not owner:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
+    normalized = normalize_reference_id(reference_id)
+    if not is_valid_reference_format(normalized):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Communal ID must be 3–32 characters (letters, numbers, hyphen, underscore).",
+        )
+    if community_is_held_as_primary_zone(db, owner, normalized):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error_code": "COMMUNITY_IS_PRIMARY_ZONE",
+                "message": (
+                    f"{normalized} is your primary zone from sign-up, so it "
+                    "cannot be left here."
+                ),
+            },
+        )
+    left = remove_communal_membership(db, owner, normalized)
+    db.commit()
+    return CommunalLeaveResponse(communal_id=normalized, left=left)
 
 
 class JoinedCommunityResponse(BaseModel):
