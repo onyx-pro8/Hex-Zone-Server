@@ -9,6 +9,11 @@ Flow (like an OAuth authorization code, without sharing the SZP password):
 3. The MDTMS server calls ``POST /mdtms/exchange`` with the code and its client
    secret and receives the user's SZP id, name, email and phone.
 
+Sellers also share MDTMS product listings with nearby SZP users: the MDTMS server
+calls ``POST /mdtms/broadcast`` with its client secret and the seller's SZP id, and
+the listing goes out as that seller's SERVICE message (topic Products), carrying a
+"View product" link back to MDTMS.
+
 Codes are short-lived, single-use, bound to the redirect URI and signed with a key
 derived from ``SECRET_KEY`` so they can never be used as SZP session tokens.
 """
@@ -30,6 +35,9 @@ from app.core.config import settings
 from app.database import get_db
 from app.middleware.auth import require_auth
 from app.models.owner import Owner
+from app.domain.service_pa_topics import SERVICE_PA_TOPICS, ServicePaValidationError
+from app.schemas.message_feature import MessageFeatureType, PropagationMessageCreate
+from app.services import message_feature_service
 
 router = APIRouter(prefix="/mdtms", tags=["mdtms"])
 
@@ -190,4 +198,120 @@ async def mdtms_exchange(payload: MdtmsExchangeRequest, db: Session = Depends(ge
         email=owner.email,
         phone=(owner.phone or "").strip(),
         username=(owner.username or "").strip(),
+    )
+
+
+_PRODUCT_SUBTOPICS = {sub.id for topic in SERVICE_PA_TOPICS if topic.id == "products" for sub in topic.subtopics}
+
+
+def _allowed_link_origins() -> set[str]:
+    """Product links may only point at the MDTMS sites allowed to sign in."""
+    from urllib.parse import urlparse
+
+    origins: set[str] = set()
+    for uri in _allowed_redirect_uris():
+        parsed = urlparse(uri)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            origins.add(f"{parsed.scheme}://{parsed.netloc}")
+    return origins
+
+
+class MdtmsBroadcastRequest(BaseModel):
+    client_id: str = Field(min_length=1, max_length=100)
+    client_secret: str = Field(min_length=1, max_length=500)
+    subject_id: str = Field(min_length=1, max_length=64, description="The seller's SZP account id.")
+    subject: str = Field(min_length=1, max_length=200, description="Message subject, usually the product name.")
+    subtopic: str = Field(min_length=1, max_length=40, description="Products subtopic, such as fruits.")
+    description: str = Field(min_length=1, max_length=2000)
+    images: list[str] = Field(default_factory=list, max_length=5)
+    link_url: str = Field(min_length=8, max_length=500)
+    link_label: str = Field(default="View product", min_length=1, max_length=40)
+    latitude: float = Field(ge=-90, le=90, description="Where the product is picked up.")
+    longitude: float = Field(ge=-180, le=180)
+
+
+class MdtmsBroadcastResponse(BaseModel):
+    message_id: str | None
+    delivered_count: int
+    skipped: bool
+    reason: str | None = None
+
+
+@router.post(
+    "/broadcast",
+    response_model=MdtmsBroadcastResponse,
+    summary="MDTMS server: share a product listing as the seller's SERVICE message",
+)
+async def mdtms_broadcast(payload: MdtmsBroadcastRequest, db: Session = Depends(get_db)):
+    _check_client(payload.client_id, payload.client_secret)
+
+    link = payload.link_url.strip()
+    if not any(link == origin or link.startswith(origin + "/") for origin in _allowed_link_origins()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error_code": "MDTMS_BAD_LINK", "message": "The product link must point at MDTMS."},
+        )
+    if payload.subtopic not in _PRODUCT_SUBTOPICS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "MDTMS_BAD_SUBTOPIC", "message": "Unknown Products subtopic."},
+        )
+    try:
+        owner_id = int(payload.subject_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "MDTMS_UNKNOWN_SUBJECT", "message": "No Safe Zone Patrol account has this id."},
+        ) from exc
+    owner = db.get(Owner, owner_id)
+    if not owner:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "MDTMS_UNKNOWN_SUBJECT", "message": "No Safe Zone Patrol account has this id."},
+        )
+    if not owner.active or owner.expired:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "MDTMS_ACCOUNT_INACTIVE", "message": "This Safe Zone Patrol account is not active."},
+        )
+
+    message = PropagationMessageCreate(
+        type=MessageFeatureType.SERVICE,
+        hid="mdtms",
+        msg={
+            "subject": payload.subject.strip(),
+            "topic": "products",
+            "subtopic": payload.subtopic,
+            "description": payload.description.strip(),
+            "images": [image.strip() for image in payload.images if image.strip()],
+            "link_url": link,
+            "link_label": payload.link_label.strip(),
+            "source": "mdtms",
+        },
+        position={"latitude": payload.latitude, "longitude": payload.longitude},
+    )
+    try:
+        result = message_feature_service.create_geo_propagated_message(db, owner, message)
+    except message_feature_service.GeoMessageSkipped as skipped:
+        detail = skipped.detail if isinstance(skipped.detail, dict) else {}
+        return MdtmsBroadcastResponse(
+            message_id=None, delivered_count=0, skipped=True, reason=str(detail.get("message") or "Not sent")
+        )
+    except (ServicePaValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "MDTMS_BAD_BROADCAST", "message": str(exc) or "The message was refused."},
+        ) from exc
+    db.commit()
+
+    # Push, WebSocket and webhook delivery, the same as a SERVICE message sent in the app.
+    from app.routers.message_feature import _finalize_geo_propagation
+
+    await _finalize_geo_propagation(db, result)
+    delivered = result.get("delivered_owner_ids") or []
+    return MdtmsBroadcastResponse(
+        message_id=str(result.get("id")) if result.get("id") is not None else None,
+        delivered_count=len(delivered),
+        skipped=bool(result.get("skipped")),
+        reason=None if delivered else "Nobody is in a zone around the pickup location yet.",
     )
