@@ -31,7 +31,7 @@ from app.services.device_entitlements import (
     admin_user_members_at_capacity,
     assert_admin_user_member_capacity,
 )
-from app.services.member_join_welcome_service import notify_members_of_new_join
+from app.services.member_join_welcome_service import member_join_welcome_text
 from app.services.account_type_policy import (
     account_type_for_invited_member,
     invited_member_inherits_admin_address,
@@ -765,7 +765,8 @@ async def join_with_qr(
         qr_crud.mark_qr_registration_used(db, qr.token)
     db.commit()
 
-    welcome = await notify_members_of_new_join(db, new_owner, notify_admin_hub=True)
+    # Only the new member sees the welcome; nothing is broadcast to the network.
+    welcome = member_join_welcome_text(db, new_owner)
     return QRJoinOwnerResponse(
         **OwnerResponse.model_validate(new_owner).model_dump(),
         join_welcome_message=welcome,

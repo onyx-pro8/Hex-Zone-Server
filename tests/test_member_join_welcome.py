@@ -1,4 +1,4 @@
-"""Welcome SERVICE message when a new user joins a zone account."""
+"""Welcome text for a new network member: shown to the joiner only, never broadcast."""
 from __future__ import annotations
 
 import uuid
@@ -6,15 +6,23 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-
-from app.database import Base, get_db
-from app.main import app
-from app.services.member_join_welcome_service import render_member_join_welcome
+from passlib.context import CryptContext
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.core import security
+from app.database import Base, get_db
+from app.main import app
+from app.services.member_join_welcome_service import render_member_join_welcome
+
 
 TEST_DATABASE_URL = "sqlite:///:memory:"
+
+
+@pytest.fixture(autouse=True)
+def plain_password_hashing(monkeypatch):
+    """Keep these tests independent of the installed bcrypt version."""
+    monkeypatch.setattr(security, "pwd_context", CryptContext(schemes=["plaintext"]))
 
 
 @pytest.fixture
@@ -37,6 +45,24 @@ def override_get_db(test_db):
     app.dependency_overrides.clear()
 
 
+@pytest.fixture
+def no_broadcast():
+    """Fail if a join pushes anything over the socket or to a smart home hub."""
+    with (
+        patch(
+            "app.websocket.manager.ws_manager.broadcast_to_users", new_callable=AsyncMock
+        ) as broadcast,
+        patch(
+            "app.services.smart_home_webhook_service.send_smart_home_webhooks",
+            new_callable=AsyncMock,
+            return_value={"webhook_owner_results": []},
+        ) as send_webhooks,
+    ):
+        yield
+    broadcast.assert_not_awaited()
+    send_webhooks.assert_not_awaited()
+
+
 async def _register_admin(client: AsyncClient, *, zone_id: str) -> tuple[int, str]:
     email = f"mjw-admin-{uuid.uuid4().hex[:10]}@example.com"
     response = await client.post(
@@ -53,14 +79,24 @@ async def _register_admin(client: AsyncClient, *, zone_id: str) -> tuple[int, st
         },
     )
     assert response.status_code == 201, response.text
+    assert response.json().get("joinWelcomeMessage") is None
     owner_id = response.json()["id"]
     login = await client.post("/owners/login", json={"email": email, "password": "SecurePassword123"})
     assert login.status_code == 200
     return owner_id, login.json()["access_token"]
 
 
+async def _message_texts(client: AsyncClient, owner_id: int, token: str) -> list[str]:
+    response = await client.get(
+        f"/messages/?owner_id={owner_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    return [row["message"] for row in response.json()]
+
+
 @pytest.mark.asyncio
-async def test_qr_join_notifies_existing_members(test_db, override_get_db):
+async def test_qr_join_welcome_goes_to_joiner_only(test_db, override_get_db, no_broadcast):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         zone_id = f"zone-mjw-{uuid.uuid4().hex[:8]}"
         admin_id, admin_token = await _register_admin(client, zone_id=zone_id)
@@ -84,51 +120,46 @@ async def test_qr_join_notifies_existing_members(test_db, override_get_db):
                 "address": "Member Address",
             },
         )
-        assert join.status_code == 200
-        joined_id = join.json()["id"]
-
-        admin_messages = await client.get(
-            f"/messages/?owner_id={admin_id}",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert admin_messages.status_code == 200
+        assert join.status_code == 200, join.text
         expected = f"Welcome! New Member has joined the {zone_id}."
-        admin_texts = [row["message"] for row in admin_messages.json()]
-        assert expected in admin_texts
-        assert any(row.get("type") == "SERVICE" for row in admin_messages.json())
+        assert join.json().get("joinWelcomeMessage") == expected
 
+        # Nothing is posted to the network: not to the admin, not into the joiner's feed.
+        assert expected not in await _message_texts(client, admin_id, admin_token)
         joined_login = await client.post(
             "/owners/login",
             json={"email": join.json()["email"], "password": "SecurePassword123"},
         )
         assert joined_login.status_code == 200
-        joined_token = joined_login.json()["access_token"]
-
-        joined_messages = await client.get(
-            f"/messages/?owner_id={joined_id}",
-            headers={"Authorization": f"Bearer {joined_token}"},
+        joined_texts = await _message_texts(
+            client, join.json()["id"], joined_login.json()["access_token"]
         )
-        assert joined_messages.status_code == 200
-        joined_texts = [row["message"] for row in joined_messages.json()]
-        assert expected in joined_texts
-        assert join.json().get("joinWelcomeMessage") == expected
+        assert expected not in joined_texts
 
 
 @pytest.mark.asyncio
-async def test_user_register_notifies_admin(test_db, override_get_db):
+async def test_member_register_welcome_goes_to_joiner_only(test_db, override_get_db, no_broadcast):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         zone_id = f"zone-mjw-reg-{uuid.uuid4().hex[:8]}"
         admin_id, admin_token = await _register_admin(client, zone_id=zone_id)
 
-        user_email = f"mjw-reg-user-{uuid.uuid4().hex[:8]}@example.com"
+        # The admin's own wording is used as written; only placeholders are filled in.
+        settings = await client.put(
+            "/me/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"memberJoinWelcome": "Hi {first_name}, welcome to {network_name}!"},
+        )
+        assert settings.status_code == 200, settings.text
+
         register = await client.post(
             "/owners/register",
             json={
-                "email": user_email,
+                "email": f"mjw-reg-user-{uuid.uuid4().hex[:8]}@example.com",
                 "zone_id": zone_id,
                 "first_name": "Registered",
                 "last_name": "User",
-                "account_type": "private",
+                # Replaced by the admin's member account type on signup.
+                "account_type": "private_plus",
                 "role": "user",
                 "account_owner_id": admin_id,
                 "password": "SecurePassword123",
@@ -136,65 +167,9 @@ async def test_user_register_notifies_admin(test_db, override_get_db):
             },
         )
         assert register.status_code == 201, register.text
-
-        admin_messages = await client.get(
-            f"/messages/?owner_id={admin_id}",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert admin_messages.status_code == 200
-        expected = f"Welcome! Registered User has joined the {zone_id}."
-        assert expected in [row["message"] for row in admin_messages.json()]
-
-
-@pytest.mark.asyncio
-async def test_qr_join_notifies_admin_smart_home(test_db, override_get_db):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        zone_id = f"zone-mjw-hub-{uuid.uuid4().hex[:8]}"
-        admin_id, admin_token = await _register_admin(client, zone_id=zone_id)
-
-        generate = await client.post(
-            "/utils/qr/generate",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={"expires_in_hours": 24},
-        )
-        assert generate.status_code == 200
-        token = generate.json()["token"]
-
-        with (
-            patch(
-                "app.services.smart_home_webhook_service.send_smart_home_webhooks",
-                new_callable=AsyncMock,
-                return_value={"webhook_owner_results": []},
-            ) as send_webhooks,
-            patch(
-                "app.services.smart_home_webhook_service.notify_smart_home_webhook_owners",
-                new_callable=AsyncMock,
-            ) as notify_owners,
-        ):
-            join = await client.post(
-                "/utils/qr/join",
-                json={
-                    "token": token,
-                    "email": f"mjw-hub-{uuid.uuid4().hex[:8]}@example.com",
-                    "first_name": "Hub",
-                    "last_name": "Member",
-                    "password": "SecurePassword123",
-                    "address": "Member Address",
-                },
-            )
-
-        assert join.status_code == 200, join.text
-        send_webhooks.assert_awaited_once()
-        args, kwargs = send_webhooks.await_args
-        assert args[1] == [admin_id]
-        payload = args[2]
-        assert payload["type"] == "SERVICE"
-        assert payload["text"] == f"Welcome! Hub Member has joined the {zone_id}."
-        assert payload["delivered_owner_ids"] == [admin_id]
-        assert payload["metadata"]["flow"] == "member_invite_qr_join"
-        assert payload["metadata"]["sender_relevant_zone"]["label"] == zone_id
-        assert kwargs["require_pushable"] is False
-        notify_owners.assert_awaited_once()
+        expected = f"Hi Registered, welcome to {zone_id}!"
+        assert register.json().get("joinWelcomeMessage") == expected
+        assert expected not in await _message_texts(client, admin_id, admin_token)
 
 
 def test_render_member_join_welcome_default():

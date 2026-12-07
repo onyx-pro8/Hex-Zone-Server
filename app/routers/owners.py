@@ -8,6 +8,7 @@ from app.schemas.schemas import (
     AccountTypeEnum,
     OwnerCreate,
     OwnerResponse,
+    QRJoinOwnerResponse,
     OwnerUpdate,
     OwnerDetailResponse,
     OwnerListResponse,
@@ -39,7 +40,7 @@ from app.services.account_type_policy import (
     has_system_access,
     is_system_administrator,
 )
-from app.services.member_join_welcome_service import notify_members_of_new_join
+from app.services.member_join_welcome_service import member_join_welcome_text
 from app.services.avatar_upload_service import (
     avatar_bytes_and_media_type,
     prepare_avatar_image_bytes,
@@ -55,7 +56,7 @@ def _normalize_owner_name(owner):
 
 @router.post(
     "/register",
-    response_model=OwnerResponse,
+    response_model=QRJoinOwnerResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Register account",
     description=(
@@ -154,10 +155,13 @@ async def register_owner(
         first_name=str(db_owner.first_name or ""),
     )
 
-    if owner.role == OwnerRoleEnum.USER:
-        await notify_members_of_new_join(db, db_owner)
+    # Only the new member sees the welcome; nothing is broadcast to the network.
+    welcome = member_join_welcome_text(db, db_owner) if owner.role == OwnerRoleEnum.USER else None
 
-    return OwnerResponse.model_validate(_normalize_owner_name(db_owner))
+    return QRJoinOwnerResponse(
+        **OwnerResponse.model_validate(_normalize_owner_name(db_owner)).model_dump(),
+        join_welcome_message=welcome,
+    )
 
 
 @router.post(

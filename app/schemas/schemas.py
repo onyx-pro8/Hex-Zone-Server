@@ -239,15 +239,15 @@ class OwnerResponse(OwnerBase):
 
 
 class QRJoinOwnerResponse(OwnerResponse):
-    """Owner created via QR invite join, with optional welcome toast text."""
+    """Owner created by joining a network (QR invite or member signup), with optional welcome text."""
 
     join_welcome_message: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("joinWelcomeMessage", "join_welcome_message"),
         serialization_alias="joinWelcomeMessage",
         description=(
-            "Rendered member-join welcome when this was a network-admin member invite. "
-            "Clients may show this as a toast after login."
+            "Rendered member-join welcome when this account joined a network admin's network. "
+            "Shown only to the new member; it is not broadcast to other members."
         ),
     )
 
