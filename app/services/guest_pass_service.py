@@ -250,10 +250,43 @@ def get_guest_pass_qr_link(
             "http_status": 403,
         }
 
+    # A pass admits one guest. Once it is used, ended or expired there is no QR to
+    # share, so say why instead of handing out a code that guests cannot use.
+    status_value = str(getattr(row.status, "value", row.status) or "").upper()
+    if status_value in (GuestPassStatus.REVOKED.value, GuestPassStatus.REJECTED.value):
+        return {
+            "error": "PASS_INACTIVE",
+            "message": f"This guest pass was {status_value.lower()}, so it has no QR code.",
+            "http_status": 409,
+        }
+    if row.used_by_guest_id:
+        return {
+            "error": "PASS_USED",
+            "message": "This guest pass has already been used. Create a new guest pass for the next visit.",
+            "http_status": 409,
+        }
+    if row.expires_at is not None and datetime.utcnow() > row.expires_at:
+        return {
+            "error": "PASS_EXPIRED",
+            "message": "This guest pass has expired. Create a new guest pass for the next visit.",
+            "http_status": 409,
+        }
+
     token_row: GuestAccessQrToken | None = None
     token_id = getattr(row, "qr_token_id", None)
     if token_id:
         token_row = db.get(GuestAccessQrToken, token_id)
+
+    # The pass is still valid, so replace a QR that guests can no longer use (for
+    # example one used up by a check-in that did not consume the pass).
+    if token_row is not None and (token_row.is_expired() or token_row.is_depleted()):
+        _revoke_linked_pass_qr(
+            db,
+            pass_row=row,
+            actor_owner_id=int(owner.id),
+            reason="pass_qr_replaced",
+        )
+        token_row = None
 
     if token_row is None or token_row.revoked_at is not None:
         token_row = _mint_pass_qr_token(db, owner=owner, pass_row=row)
