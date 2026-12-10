@@ -19,6 +19,7 @@ ZONE_NAME_MAX_LENGTH = 120
 # Individual (exclusive) accounts: up to 2 secondary zones.
 # Primary comes from a subscribed Communal ID (calculated at signup), not user-created.
 INDIVIDUAL_SECONDARY_ZONE_LIMIT = 2
+INDIVIDUAL_PRIMARY_ZONE_LIMIT = 1
 
 
 @dataclass
@@ -55,6 +56,10 @@ class ZoneCapabilities:
     # Zones the user created, and joined communities (1 slot each) in the total.
     own_zone_count: int = 0
     joined_community_count: int = 0
+    # Primary zones in use: the account's primary zones plus every joined
+    # community, because a community is made of primary zones.
+    primary_slots_used: int = 0
+    can_join_community: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -73,6 +78,8 @@ class ZoneCapabilities:
             "can_create_secondary": self.can_create_secondary,
             "own_zone_count": self.own_zone_count,
             "joined_community_count": self.joined_community_count,
+            "primary_slots_used": self.primary_slots_used,
+            "can_join_community": self.can_join_community,
         }
 
 
@@ -196,25 +203,35 @@ def build_capabilities(
     account_type: str | None = None,
     is_invited_member: bool = False,
     joined_communities: int = 0,
+    joined_primary_communities: int | None = None,
 ) -> ZoneCapabilities:
     """Capabilities for ``total_zones`` own zones plus ``joined_communities``.
 
     Each joined community uses one zone slot, so it counts toward the same
-    total as the zones the user created.
+    total as the zones the user created. Only primary zones carry a Communal
+    ID, so each joined community is also a primary zone:
+    ``joined_primary_communities`` (by default ``joined_communities``) counts
+    toward the primary limit too.
     """
     joined = max(0, int(joined_communities))
+    joined_primary = (
+        joined
+        if joined_primary_communities is None
+        else max(0, int(joined_primary_communities))
+    )
     caps = _build_capabilities_for_total(
         role,
         total_zones=total_zones + joined,
         admin_primary_count=admin_primary_count,
         account_type=account_type,
         is_invited_member=is_invited_member,
+        joined_primary=joined_primary,
     )
     caps.own_zone_count = max(0, int(total_zones))
     caps.joined_community_count = joined
     if caps.reason and joined:
         caps.reason = (
-            f"{caps.reason} Each community you joined counts as 1 zone "
+            f"{caps.reason} Each community you joined counts as 1 primary zone "
             f"({joined} joined)."
         )
     return caps
@@ -227,9 +244,13 @@ def _build_capabilities_for_total(
     admin_primary_count: int,
     account_type: str | None = None,
     is_invited_member: bool = False,
+    joined_primary: int = 0,
 ) -> ZoneCapabilities:
     normalized = (role or "").strip().lower()
     account_key = str(account_type or "").strip().lower()
+    # Primary zones this user has: the account's primary zones (an Individual's
+    # own, or the administrator's, which members share) plus joined communities.
+    primary_used = max(0, int(admin_primary_count)) + max(0, int(joined_primary))
 
     # Solo Individual = self sign-up OR provisioned by system admin (Private QR):
     # account root; optional Communal ID at signup may provision a primary;
@@ -255,11 +276,14 @@ def _build_capabilities_for_total(
             reason=reason,
             # Communal-sourced primary exists; user cannot create another primary.
             admin_primary_count=max(0, int(admin_primary_count)),
-            max_primary=1,
+            max_primary=INDIVIDUAL_PRIMARY_ZONE_LIMIT,
             next_zone_is_primary=False,
             member_secondary_limit=max_total,
             can_create_primary=False,
             can_create_secondary=remaining_total > 0,
+            primary_slots_used=primary_used,
+            # Their one primary is a community, so they hold one at a time.
+            can_join_community=primary_used < INDIVIDUAL_PRIMARY_ZONE_LIMIT,
         )
 
     max_primary = max_admin_primary_zones()
@@ -268,7 +292,7 @@ def _build_capabilities_for_total(
     if normalized == "administrator":
         max_total = max_admin_zones()
         remaining_total = max(0, max_total - total_zones)
-        can_primary = remaining_total > 0 and admin_primary_count < max_primary
+        can_primary = remaining_total > 0 and primary_used < max_primary
         can_secondary = remaining_total > 0
         next_is_primary = can_primary
         reason = None
@@ -291,6 +315,9 @@ def _build_capabilities_for_total(
             member_secondary_limit=member_limit,
             can_create_primary=can_primary,
             can_create_secondary=can_secondary,
+            primary_slots_used=primary_used,
+            # A community needs a free zone slot and a free primary slot.
+            can_join_community=can_primary,
         )
 
     max_total = member_limit
@@ -321,7 +348,22 @@ def _build_capabilities_for_total(
         member_secondary_limit=member_limit,
         can_create_primary=False,
         can_create_secondary=remaining_total > 0,
+        primary_slots_used=primary_used,
+        can_join_community=remaining_total > 0 and primary_used < max_primary,
     )
+
+
+def primary_quota_message(capabilities: ZoneCapabilities) -> str:
+    """Why no primary slot is free, naming the joined communities that use one."""
+    message = (
+        f"Maximum of {capabilities.max_primary} primary zones for administrators reached."
+    )
+    joined = max(0, capabilities.primary_slots_used - capabilities.admin_primary_count)
+    if joined:
+        message += (
+            f" Each community you joined counts as 1 primary zone ({joined} joined)."
+        )
+    return message
 
 
 def enforce_can_create(capabilities: ZoneCapabilities) -> None:
@@ -409,7 +451,7 @@ def prepare_create_zone_policy(db: Session, owner: Owner) -> ZoneCapabilities:
 
 
 def capabilities_for_owner(db: Session, owner: Owner) -> ZoneCapabilities:
-    from app.services.communal_zone_service import count_joined_communities_for_quota
+    from app.services.communal_zone_service import list_joined_community_slots
 
     invited = owner_is_invited_member(owner)
     account_key = str(owner.account_type.value or "").strip().lower()
@@ -419,13 +461,17 @@ def capabilities_for_owner(db: Session, owner: Owner) -> ZoneCapabilities:
     else:
         total = count_zones_for_creator(db, owner.id)
     admin_primary = admin_primary_count_for_account(db, owner)
+    slots = list_joined_community_slots(db, owner)
     return build_capabilities(
         owner.role.value,
         total_zones=total,
         admin_primary_count=admin_primary,
         account_type=owner.account_type.value,
         is_invited_member=invited,
-        joined_communities=count_joined_communities_for_quota(db, owner),
+        joined_communities=sum(1 for slot in slots if slot.counts_toward_limit),
+        # Every joined community is a primary zone, including a Solo
+        # Individual's first one, which uses no secondary slot.
+        joined_primary_communities=len(slots),
     )
 
 
@@ -611,10 +657,7 @@ def prepare_zone_tier_on_create(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "error_code": "ZONE_PRIMARY_QUOTA_REACHED",
-                "message": (
-                    f"Maximum of {caps.max_primary} primary zones for "
-                    "administrators reached."
-                ),
+                "message": primary_quota_message(caps),
             },
         )
     if not will_be_primary and not caps.can_create_secondary:
@@ -673,15 +716,13 @@ def apply_zone_tier_on_update(
 
     zone_owner = db.get(Owner, zone.owner_id) or caller
     caps = prepare_create_zone_policy(db, zone_owner)
-    if requested and caps.admin_primary_count >= caps.max_primary:
+    # Joined communities take primary slots too (primary_slots_used).
+    if requested and caps.primary_slots_used >= caps.max_primary:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "error_code": "ZONE_PRIMARY_QUOTA_REACHED",
-                "message": (
-                    f"Maximum of {caps.max_primary} primary zones for "
-                    "administrators reached."
-                ),
+                "message": primary_quota_message(caps),
             },
         )
 

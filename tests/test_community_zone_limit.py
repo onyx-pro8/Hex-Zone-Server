@@ -157,9 +157,15 @@ async def test_joined_community_uses_one_slot_and_full_limit_refuses_join(db):
     assert caps["joined_community_count"] == 1
     assert caps["remaining_total"] == 0
     assert caps["can_create_zone"] is False
-    assert "Each community you joined counts as 1 zone" in caps["reason"]
+    assert caps["primary_slots_used"] == 2
+    assert caps["can_join_community"] is False
+    assert "Each community you joined counts as 1 primary zone (1 joined)." in caps["reason"]
     assert refused.status_code == 409, refused.text
-    assert refused.json()["error_code"] == "COMMUNITY_JOIN_ZONE_LIMIT"
+    assert refused.json()["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+    # With the total full too, a secondary zone would still use the slot.
+    assert refused.json()["message"].endswith(
+        "To join COMM-TWO, leave a community or delete one of your primary zones."
+    )
     assert repeat.status_code == 200
     assert repeat.json()["already_joined"] is True
 
@@ -184,25 +190,146 @@ async def test_joined_community_blocks_creating_a_zone_past_the_limit(db):
 
 
 @pytest.mark.asyncio
-async def test_solo_individual_first_community_is_primary_then_two_slots(db):
-    _communities(db, "ONE", "TWO", "THREE", "FOUR")
+async def test_joined_community_takes_a_primary_slot(db):
+    _communities(db, "ONE", "TWO")
+    admin = _owner(db, first="Admin", zone_id="NET-HOME")
+    _zone(db, admin, name="Home", is_primary=True)
+
+    async with _client() as client:
+        assert (await _join(client, admin, "ONE")).status_code == 200
+        caps = await _caps(client, admin)
+        refused = await _join(client, admin, "TWO")
+        primary = await client.post(
+            "/zones/",
+            headers=_auth(admin),
+            json={
+                "name": "Garage",
+                "zone_type": "geofence",
+                "geometry": {},
+                "config": {},
+                "is_primary": True,
+            },
+        )
+
+    assert caps["admin_primary_count"] == 1
+    assert caps["primary_slots_used"] == 2
+    assert caps["remaining_total"] == 1
+    assert caps["can_create_primary"] is False
+    assert caps["next_zone_is_primary"] is False
+    assert caps["can_create_secondary"] is True
+    assert caps["can_join_community"] is False
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert body["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+    assert "2 of 2 primary zones are in use" in body["message"]
+    assert body["message"].endswith(
+        "To join COMM-TWO, leave a community or change one of your primary zones to secondary."
+    )
+    assert primary.status_code == 409, primary.text
+    assert primary.json()["error_code"] == "ZONE_PRIMARY_QUOTA_REACHED"
+    assert "Each community you joined counts as 1 primary zone (1 joined)." in primary.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_two_primary_zones_leave_no_slot_for_a_community(db):
+    _communities(db, "ONE")
+    admin = _owner(db, first="Admin", zone_id="NET-HOME")
+    _zone(db, admin, name="Home", is_primary=True)
+    _zone(db, admin, name="Park", is_primary=True)
+
+    async with _client() as client:
+        caps = await _caps(client, admin)
+        refused = await _join(client, admin, "ONE")
+
+    assert caps["remaining_total"] == 1
+    assert caps["can_join_community"] is False
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert body["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+    assert body["message"].endswith(
+        "To join COMM-ONE, change one of your primary zones to secondary."
+    )
+
+
+@pytest.mark.asyncio
+async def test_joined_community_blocks_making_a_zone_primary(db):
+    from fastapi import HTTPException
+
+    from app.services.zone_policy import apply_zone_tier_on_update
+
+    _communities(db, "ONE")
+    admin = _owner(db, first="Admin", zone_id="NET-HOME")
+    _zone(db, admin, name="Home", is_primary=True)
+    _zone(db, admin, name="Yard")
+
+    async with _client() as client:
+        assert (await _join(client, admin, "ONE")).status_code == 200
+
+    yard = (
+        db.query(Zone)
+        .options(defer(Zone.geo_fence_polygon))
+        .filter(Zone.name == "Yard")
+        .one()
+    )
+    with pytest.raises(HTTPException) as refused:
+        apply_zone_tier_on_update(db, admin, yard, requested_is_primary=True)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["error_code"] == "ZONE_PRIMARY_QUOTA_REACHED"
+    assert yard.is_primary is False
+
+
+@pytest.mark.asyncio
+async def test_member_community_counts_with_the_network_primary_zones(db):
+    _communities(db, "ONE", "TWO")
+    admin = _owner(db, first="Admin", zone_id="NET-HOME")
+    _zone(db, admin, name="Home", is_primary=True)
+    member = _owner(db, first="Member", zone_id="NET-HOME", role=OwnerRole.USER)
+    member.account_owner_id = admin.id
+    db.commit()
+
+    async with _client() as client:
+        admin_joined = await _join(client, admin, "TWO")
+        joined = await _join(client, member, "ONE")
+        caps = await _caps(client, member)
+        refused = await _join(client, member, "TWO")
+
+    assert admin_joined.status_code == 200, admin_joined.text
+    assert joined.status_code == 200, joined.text
+    # 3 minus the network's 1 primary zone: the administrator's own joined
+    # community is not shared with members, so it does not shrink their slots.
+    assert caps["max_total"] == 2
+    assert caps["primary_slots_used"] == 2
+    assert caps["can_create_secondary"] is True
+    assert caps["can_join_community"] is False
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+
+
+@pytest.mark.asyncio
+async def test_solo_individual_holds_one_community_as_their_primary(db):
+    _communities(db, "ONE", "TWO")
     solo = _owner(db, first="Solo", zone_id="NET-SOLO", account_type=AccountType.EXCLUSIVE)
 
     async with _client() as client:
-        joins = [await _join(client, solo, name) for name in ("ONE", "TWO", "THREE")]
+        joined = await _join(client, solo, "ONE")
         caps = await _caps(client, solo)
-        refused = await _join(client, solo, "FOUR")
+        refused = await _join(client, solo, "TWO")
         listed = await client.get("/zones/joined-communities", headers=_auth(solo))
 
-    assert [res.status_code for res in joins] == [200, 200, 200]
-    assert caps["joined_community_count"] == 2
-    assert caps["remaining_total"] == 0
-    assert refused.status_code == 409
+    assert joined.status_code == 200, joined.text
+    assert caps["joined_community_count"] == 0
+    assert caps["primary_slots_used"] == 1
+    assert caps["max_primary"] == 1
+    # The community is their primary, so both secondary zones stay free.
+    assert caps["remaining_total"] == 2
+    assert caps["can_join_community"] is False
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+    assert refused.json()["message"].endswith("To join COMM-TWO, leave a community.")
     rows = listed.json()
     assert [(row["communal_id"], row["counts_toward_limit"], row["is_primary_slot"]) for row in rows] == [
         ("COMM-ONE", False, True),
-        ("COMM-TWO", True, False),
-        ("COMM-THREE", True, False),
     ]
     assert rows[0]["zone_count"] == 1
     assert rows[0]["zones"][0]["name"] == "ONE hall"
@@ -224,14 +351,20 @@ async def test_signup_primary_community_is_not_counted_twice(db):
     )
 
     async with _client() as client:
-        joined = await _join(client, solo, "TWO")
         caps = await _caps(client, solo)
+        refused = await _join(client, solo, "TWO")
         listed = await client.get("/zones/joined-communities", headers=_auth(solo))
 
-    assert joined.status_code == 200, joined.text
-    assert caps["joined_community_count"] == 1
-    assert caps["remaining_total"] == 1
-    assert [row["communal_id"] for row in listed.json()] == ["COMM-TWO"]
+    # The sign-up community is their one primary zone, counted once.
+    assert caps["primary_slots_used"] == 1
+    assert caps["joined_community_count"] == 0
+    assert caps["remaining_total"] == 2
+    assert caps["can_join_community"] is False
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error_code"] == "COMMUNITY_JOIN_PRIMARY_LIMIT"
+    # It cannot be left, so the message does not suggest leaving.
+    assert "To join" not in refused.json()["message"]
+    assert listed.json() == []
 
 
 @pytest.mark.asyncio

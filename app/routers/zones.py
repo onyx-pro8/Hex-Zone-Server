@@ -30,7 +30,7 @@ from app.services.communal_zone_service import (
     register_communal_id,
     add_communal_membership,
     community_is_held_as_primary_zone,
-    community_join_uses_zone_slot,
+    community_join_takes_slot,
     list_joined_community_slots,
     remove_communal_membership,
     registry_communal_id_taken,
@@ -400,6 +400,9 @@ class ZoneCapabilitiesResponse(BaseModel):
     can_create_secondary: bool = False
     own_zone_count: int = 0
     joined_community_count: int = 0
+    # Primary zones in use, joined communities included (each is 1 primary zone).
+    primary_slots_used: int = 0
+    can_join_community: bool = False
 
 
 class _DynamicResolvedCenter(BaseModel):
@@ -1844,6 +1847,40 @@ def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
     return text
 
 
+def _community_join_refusal(caps, reference_id: str) -> dict[str, str]:
+    """Which limit stops this join (primary zones or zone total), and what frees a slot."""
+    if caps.primary_slots_used < caps.max_primary:
+        return {
+            "error_code": "COMMUNITY_JOIN_ZONE_LIMIT",
+            "message": (
+                f"Zone limit reached: all {caps.max_total} of your zone slots are "
+                "in use, and each community you join counts as 1 zone. Delete one "
+                f"of your zones to join {reference_id}."
+            ),
+        }
+    used = caps.primary_slots_used
+    message = (
+        f"Primary zone limit reached: {used} of {caps.max_primary} primary "
+        f"{'zone is' if used == 1 else 'zones are'} in use. Only primary zones "
+        "carry a Communal ID, so each community you join counts as 1 primary zone."
+    )
+    steps: list[str] = []
+    if used > caps.admin_primary_count:
+        steps.append("leave a community")
+    is_network_admin = (caps.role or "").strip().lower() == "administrator" and caps.max_primary > 1
+    if is_network_admin and caps.admin_primary_count:
+        # A secondary zone still uses a zone slot, so with the total full only
+        # deleting a primary zone frees both slots.
+        steps.append(
+            "change one of your primary zones to secondary"
+            if caps.remaining_total > 0
+            else "delete one of your primary zones"
+        )
+    if steps:
+        message += f" To join {reference_id}, {' or '.join(steps)}."
+    return {"error_code": "COMMUNITY_JOIN_PRIMARY_LIMIT", "message": message}
+
+
 @router.post(
     "/communal-ids/{reference_id}/join",
     response_model=CommunalJoinResponse,
@@ -1852,7 +1889,10 @@ def _communal_welcome_text(db: Session, owner: Owner, reference_id: str) -> str:
         "Subscribe the signed-in account to a registered Communal ID. "
         "Each Communal ID the account joins for the first time returns that "
         "community's welcome message, even when the account already belongs "
-        "to other communities."
+        "to other communities. A community from another network counts as 1 "
+        "primary zone and 1 zone of the total, so the join is refused (409) "
+        "when no primary slot is free (`COMMUNITY_JOIN_PRIMARY_LIMIT`) or no "
+        "zone slot is free (`COMMUNITY_JOIN_ZONE_LIMIT`)."
     ),
 )
 async def join_communal_id(
@@ -1874,20 +1914,13 @@ async def join_communal_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Communal ID {normalized} is not registered.",
         )
-    if community_join_uses_zone_slot(db, owner, normalized):
+    if community_join_takes_slot(db, owner, normalized):
         lock_creator_for_zone_policy(db, int(owner.id))
         caps = capabilities_for_owner(db, owner)
-        if not caps.can_create_zone:
+        if not caps.can_join_community:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail={
-                    "error_code": "COMMUNITY_JOIN_ZONE_LIMIT",
-                    "message": (
-                        f"Zone limit reached: all {caps.max_total} of your zone "
-                        "slots are in use, and each community you join counts "
-                        f"as 1 zone. Delete one of your zones to join {normalized}."
-                    ),
-                },
+                detail=_community_join_refusal(caps, normalized),
             )
     is_new = add_communal_membership(db, owner, normalized)
     db.commit()
@@ -1919,8 +1952,8 @@ class CommunalLeaveResponse(BaseModel):
     summary="Leave a joined Communal ID",
     description=(
         "Remove the signed-in account from a community it joined, which frees "
-        "the zone slot the community used. `left` is false when the account had "
-        "not joined it. A community held as the account's calculated primary "
+        "the primary zone and zone slot the community used. `left` is false "
+        "when the account had not joined it. A community held as the account's calculated primary "
         "zone (chosen at sign-up) cannot be left here."
     ),
 )
@@ -1970,7 +2003,8 @@ class JoinedCommunityResponse(BaseModel):
     summary="Communities the caller joined, with their zones",
     description=(
         "Each community joined from another network uses one zone slot, however "
-        "many zones it has (`counts_toward_limit`). A Solo Individual's first "
+        "many zones it has (`counts_toward_limit`), and counts as 1 primary "
+        "zone toward the primary limit. A Solo Individual's first "
         "community is their primary (`is_primary_slot`) and uses no slot. "
         "Communities from the caller's own network, and a community already "
         "held as the caller's calculated primary zone, are left out. "

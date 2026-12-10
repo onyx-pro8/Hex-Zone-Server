@@ -706,7 +706,8 @@ def list_joined_community_slots(db: Session, owner) -> list[JoinedCommunitySlot]
     """Communities this account joined, in join order, as zone slots.
 
     Each community joined from another network uses one zone slot, however many
-    zones it has. Left out: unregistered (legacy) IDs, communities minted by the
+    zones it has, and counts as one primary zone (only primary zones carry a
+    Communal ID). Left out: unregistered (legacy) IDs, communities minted by the
     account or its own network (those zones are already the network's own), and
     a community the account already holds as its calculated primary zone (that
     zone is counted instead). A Solo Individual without a calculated primary
@@ -744,14 +745,12 @@ def list_joined_community_slots(db: Session, owner) -> list[JoinedCommunitySlot]
     return slots
 
 
-def count_joined_communities_for_quota(db: Session, owner) -> int:
-    return sum(
-        1 for slot in list_joined_community_slots(db, owner) if slot.counts_toward_limit
-    )
+def community_join_takes_slot(db: Session, owner, reference_id: str) -> bool:
+    """True when joining this community would add one to the joined slots.
 
-
-def community_join_uses_zone_slot(db: Session, owner, reference_id: str) -> bool:
-    """True when joining this community would take one more zone slot."""
+    Such a join takes a primary slot, and except for a Solo Individual's first
+    community it also takes a zone slot.
+    """
     from app.models import CommunalIdRegistry
 
     normalized = normalize_reference_id(reference_id)
@@ -764,13 +763,7 @@ def community_join_uses_zone_slot(db: Session, owner, reference_id: str) -> bool
     )
     if row is None or _community_is_own(row, owner):
         return False
-    copies = _communal_copy_sources(db, owner)
-    if normalized in copies:
-        return False
-    if _is_solo_individual(owner) and not copies:
-        # The first community is a Solo Individual's primary.
-        return any(slot.is_primary_slot for slot in list_joined_community_slots(db, owner))
-    return True
+    return normalized not in _communal_copy_sources(db, owner)
 
 
 def add_communal_membership(db: Session, owner, reference_id: str) -> bool:
