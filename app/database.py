@@ -999,6 +999,16 @@ def init_db():
                 )
             )
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_zone_creator_id ON zones (creator_id);"))
+            is_primary_column_is_new = (
+                conn.execute(
+                    text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() "
+                        "AND table_name = 'zones' AND column_name = 'is_primary'"
+                    )
+                ).first()
+                is None
+            )
             conn.execute(
                 text(
                     """
@@ -1008,31 +1018,35 @@ def init_db():
                 )
             )
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_zones_is_primary ON zones (is_primary);"))
-            # Backfill: for each account administrator, mark their earliest
-            # MAX_ZONES_ADMINISTRATOR_PRIMARY (2) zones as primary; all others secondary.
-            conn.execute(
-                text(
-                    """
-                    WITH admin_zones AS (
-                        SELECT
-                            z.id AS zone_id,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY z.creator_id
-                                ORDER BY z.created_at ASC NULLS LAST, z.id ASC
-                            ) AS rn
-                        FROM zones z
-                        INNER JOIN owners o ON o.id = z.creator_id
-                        WHERE lower(o.role::text) = 'administrator'
+            # Backfill, only when the column is first added: for each account
+            # administrator, mark their earliest MAX_ZONES_ADMINISTRATOR_PRIMARY (2)
+            # zones as primary; all others secondary. After that the tier is the
+            # administrator's choice. Running this at every start made zones they
+            # had kept secondary primary again, past the limit of 2 primary zones.
+            if is_primary_column_is_new:
+                conn.execute(
+                    text(
+                        """
+                        WITH admin_zones AS (
+                            SELECT
+                                z.id AS zone_id,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY z.creator_id
+                                    ORDER BY z.created_at ASC NULLS LAST, z.id ASC
+                                ) AS rn
+                            FROM zones z
+                            INNER JOIN owners o ON o.id = z.creator_id
+                            WHERE lower(o.role::text) = 'administrator'
+                        )
+                        UPDATE zones
+                        SET is_primary = TRUE
+                        WHERE id IN (
+                            SELECT zone_id FROM admin_zones WHERE rn <= 2
+                        )
+                        AND is_primary IS DISTINCT FROM TRUE;
+                        """
                     )
-                    UPDATE zones
-                    SET is_primary = TRUE
-                    WHERE id IN (
-                        SELECT zone_id FROM admin_zones WHERE rn <= 2
-                    )
-                    AND is_primary IS DISTINCT FROM TRUE;
-                    """
                 )
-            )
             conn.execute(
                 text(
                     """
