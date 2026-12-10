@@ -534,8 +534,16 @@ def zone_message_event_to_member_zone_message_response(
     subject = None
     topic = None
     subtopic = None
+    link_url = None
+    link_label = None
     message_text = row.text
     if row.type in (CanonicalMessageType.PA.value, CanonicalMessageType.SERVICE.value):
+        # A button under the message, e.g. "View product" on an MDTMS listing: plain web links only.
+        raw_link = body.get("link_url")
+        if isinstance(raw_link, str) and raw_link.strip().lower().startswith(("https://", "http://")):
+            link_url = raw_link.strip()[:500]
+            raw_label = body.get("link_label")
+            link_label = (raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else "Open link")[:40]
         raw_subject = body.get("subject")
         raw_topic = body.get("topic")
         raw_subtopic = body.get("subtopic")
@@ -648,6 +656,8 @@ def zone_message_event_to_member_zone_message_response(
         topic=topic,
         subtopic=subtopic,
         images=images,
+        link_url=link_url,
+        link_label=link_label,
         relevant_zone_name=privacy.get("relevant_zone_name"),
         relevant_zone_network_id=privacy.get("relevant_zone_network_id"),
         relevant_zone_label=privacy.get("relevant_zone_label"),

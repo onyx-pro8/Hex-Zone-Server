@@ -970,6 +970,14 @@ class ZoneMessageResponse(BaseModel):
         default=None,
         description="Up to 5 image URLs attached to the message (https or data URLs).",
     )
+    link_url: Optional[str] = Field(
+        default=None,
+        description="PA / SERVICE web link (http or https) to show as a button under the message, e.g. an MDTMS product from **`body_json.link_url`**.",
+    )
+    link_label: Optional[str] = Field(
+        default=None,
+        description="Button text for **`link_url`** (at most 40 characters), e.g. **View product**.",
+    )
 
     model_config = ConfigDict(
         from_attributes=True,
