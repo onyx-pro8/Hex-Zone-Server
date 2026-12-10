@@ -377,6 +377,18 @@ def count_zones_with_communal_id(db: Session, reference_id: str) -> int:
     return count
 
 
+def _zone_parameters_communal_ids(parameters: Any) -> set[str]:
+    """Communal IDs stored in a zone's parameters (list and legacy single id)."""
+    params = parameters if isinstance(parameters, dict) else {}
+    config = params.get("config") if isinstance(params.get("config"), dict) else {}
+    ids = set(_coerce_id_list(config.get("communal_ids") or config.get("communalIds")))
+    legacy = config.get("communal_id") or config.get("communalId")
+    if isinstance(legacy, str) and legacy.strip():
+        ids.add(normalize_reference_id(legacy))
+    ids.discard("")
+    return ids
+
+
 def find_zones_by_communal_id(db: Session, reference_id: str) -> list[Zone]:
     normalized = normalize_reference_id(reference_id)
     if not normalized or db is None:
@@ -660,11 +672,36 @@ def owner_has_joined_communal(db: Session, owner, reference_id: str) -> bool:
 
 @dataclass(frozen=True)
 class JoinedCommunitySlot:
-    """One joined community as it stands against the account's zone limit."""
+    """One joined community as it stands against the account's zone limits."""
 
     reference_id: str
     counts_toward_limit: bool
     is_primary_slot: bool = False
+    # Primary zones it counts as, and zones of the total when it counts toward
+    # the limit: one per zone it adds (see _community_new_zones).
+    zones_counted: int = 1
+    # The zones it adds to the account's view, each listed under one community.
+    zone_ids: tuple[int, ...] = ()
+
+
+def _copy_source_zone_ids(db: Session, owner) -> set[int]:
+    """Zones this account's calculated primary zones (sign-up copies) were built from."""
+    rows = (
+        db.query(Zone.parameters)
+        .filter(Zone.creator_id == int(owner.id), Zone.active.is_(True))
+        .all()
+    )
+    ids: set[int] = set()
+    for (params,) in rows:
+        config = params.get("config") if isinstance(params, dict) else None
+        if not isinstance(config, dict) or not config.get("is_communal_primary"):
+            continue
+        for value in config.get("source_zone_ids") or []:
+            try:
+                ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+    return ids
 
 
 def _communal_copy_sources(db: Session, owner) -> set[str]:
@@ -702,16 +739,91 @@ def _community_is_own(row, owner) -> bool:
     return bool(own_network) and str(getattr(row, "network_id", "") or "").strip() == own_network
 
 
+def _account_owner_ids(db: Session, owner) -> set[int]:
+    """The owner, their account holder, and the account's other members."""
+    from app.models import Owner
+    from app.services.access_policy import account_root_id
+
+    root = int(account_root_id(owner))
+    ids = {root, int(owner.id)}
+    rows = db.query(Owner.id).filter(Owner.account_owner_id == root).all()
+    ids.update(int(row[0]) for row in rows)
+    return ids
+
+
+def _community_new_zones(
+    db: Session, owner, reference_ids: list[str]
+) -> dict[str, tuple[tuple[int, ...], int]]:
+    """For each community, in the given (join) order: (zones it adds, all its zones).
+
+    A zone is added once, under the first of these communities that has it
+    (a zone can carry several Communal IDs). A zone the account already sees
+    is not added again: its own zones, zones shared into its network through
+    the network's own Communal IDs, and the zones its calculated primary zone
+    (sign-up copy) was built from.
+    """
+    order = [cid for cid in (normalize_reference_id(c) for c in reference_ids) if cid]
+    result: dict[str, tuple[tuple[int, ...], int]] = {cid: ((), 0) for cid in order}
+    if not order or db is None:
+        return result
+    wanted = set(order)
+    account_ids = _account_owner_ids(db, owner)
+    network = caller_network_id(owner)
+    network_ids = set(list_registry_ids_for_network(db, network)) if network else set()
+    seen = _copy_source_zone_ids(db, owner)
+    totals = {cid: 0 for cid in order}
+    candidates: list[tuple[int, set[str]]] = []
+    rows = (
+        db.query(Zone.id, Zone.owner_id, Zone.creator_id, Zone.parameters)
+        .filter(Zone.active.is_(True))
+        .order_by(Zone.id.asc())
+        .all()
+    )
+    for zone_id, zone_owner_id, creator_id, parameters in rows:
+        zone_ids = _zone_parameters_communal_ids(parameters)
+        ids = zone_ids & wanted
+        if not ids:
+            continue
+        for cid in ids:
+            totals[cid] += 1
+        own = int(zone_owner_id or 0) in account_ids or int(creator_id or 0) in account_ids
+        if own or zone_ids & network_ids:
+            continue
+        candidates.append((int(zone_id), ids))
+    for cid in order:
+        added: list[int] = []
+        for zone_id, ids in candidates:
+            if cid in ids and zone_id not in seen:
+                seen.add(zone_id)
+                added.append(zone_id)
+        result[cid] = (tuple(added), totals[cid])
+    return result
+
+
+def _zones_counted(added: tuple[int, ...], total: int, *, solo: bool) -> int:
+    """Primary zones a community counts as: 1 per zone it adds.
+
+    A community with no zones yet still counts 1, so it cannot be joined past
+    the limit while empty. A Solo Individual's community is their one primary
+    zone, because its zones merge into one, as at sign-up.
+    """
+    if solo:
+        return 1
+    return len(added) if total else 1
+
+
 def list_joined_community_slots(db: Session, owner) -> list[JoinedCommunitySlot]:
     """Communities this account joined, in join order, as zone slots.
 
-    Each community joined from another network uses one zone slot, however many
-    zones it has, and counts as one primary zone (only primary zones carry a
-    Communal ID). Left out: unregistered (legacy) IDs, communities minted by the
-    account or its own network (those zones are already the network's own), and
-    a community the account already holds as its calculated primary zone (that
-    zone is counted instead). A Solo Individual without a calculated primary
-    takes their first community as the primary, which uses no secondary slot.
+    Each community joined from another network counts as one primary zone per
+    zone it adds (``zones_counted``, ``zone_ids``), and as many zones of the
+    total; a zone the account already sees, or that an earlier community
+    added, is not counted again. Left out: unregistered (legacy) IDs,
+    communities minted by the account or its own network (those zones are
+    already the network's own), and a community the account already holds as
+    its calculated primary zone (that zone is counted instead). A Solo
+    Individual without a calculated primary takes their first community as
+    the primary, which uses no secondary slot.
     """
     from app.models import CommunalIdRegistry
 
@@ -727,43 +839,62 @@ def list_joined_community_slots(db: Session, owner) -> list[JoinedCommunitySlot]
         .all()
     }
     copies = _communal_copy_sources(db, owner)
-    primary_free = _is_solo_individual(owner) and not copies
-    slots: list[JoinedCommunitySlot] = []
+    counted: list[str] = []
     for reference_id in joined:
         row = registry.get(reference_id)
         if row is None or reference_id in copies or _community_is_own(row, owner):
             continue
-        if primary_free:
-            primary_free = False
-            slots.append(
-                JoinedCommunitySlot(
-                    reference_id, counts_toward_limit=False, is_primary_slot=True
-                )
+        counted.append(reference_id)
+    zones = _community_new_zones(db, owner, counted)
+    solo = _is_solo_individual(owner)
+    primary_free = solo and not copies
+    slots: list[JoinedCommunitySlot] = []
+    for reference_id in counted:
+        added, total = zones[reference_id]
+        count = _zones_counted(added, total, solo=solo)
+        is_primary_slot = primary_free
+        primary_free = False
+        slots.append(
+            JoinedCommunitySlot(
+                reference_id,
+                counts_toward_limit=not is_primary_slot,
+                is_primary_slot=is_primary_slot,
+                zones_counted=count,
+                zone_ids=added,
             )
-            continue
-        slots.append(JoinedCommunitySlot(reference_id, counts_toward_limit=True))
+        )
     return slots
 
 
-def community_join_takes_slot(db: Session, owner, reference_id: str) -> bool:
-    """True when joining this community would add one to the joined slots.
+def community_join_cost(db: Session, owner, reference_id: str) -> tuple[int, int] | None:
+    """(primary zones, zones of the total) that joining this community uses.
 
-    Such a join takes a primary slot, and except for a Solo Individual's first
-    community it also takes a zone slot.
+    None when the join uses no slot: already joined, unregistered, minted by
+    the account or its own network, or held as the calculated primary zone.
+    A Solo Individual's community is their primary zone, outside their
+    secondary total.
     """
     from app.models import CommunalIdRegistry
 
     normalized = normalize_reference_id(reference_id)
     if not normalized or owner_has_joined_communal(db, owner, normalized):
-        return False
+        return None
     row = (
         db.query(CommunalIdRegistry)
         .filter(CommunalIdRegistry.reference_id == normalized)
         .first()
     )
     if row is None or _community_is_own(row, owner):
-        return False
-    return normalized not in _communal_copy_sources(db, owner)
+        return None
+    if normalized in _communal_copy_sources(db, owner):
+        return None
+    if _is_solo_individual(owner):
+        return 1, 0
+    # Zones an already joined community added are not counted again.
+    earlier = [slot.reference_id for slot in list_joined_community_slots(db, owner)]
+    added, total = _community_new_zones(db, owner, [*earlier, normalized])[normalized]
+    zones = _zones_counted(added, total, solo=False)
+    return zones, zones
 
 
 def add_communal_membership(db: Session, owner, reference_id: str) -> bool:

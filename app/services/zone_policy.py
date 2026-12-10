@@ -53,13 +53,15 @@ class ZoneCapabilities:
     member_secondary_limit: int = 1
     can_create_primary: bool = False
     can_create_secondary: bool = False
-    # Zones the user created, and joined communities (1 slot each) in the total.
+    # Zones the user created, and the joined communities in the total, with the
+    # zones they count as (one per zone a community adds to the user's view).
     own_zone_count: int = 0
     joined_community_count: int = 0
-    # Primary zones in use: the account's primary zones plus every joined
-    # community, because a community is made of primary zones.
+    joined_zone_count: int = 0
+    # Primary zones in use: the account's primary zones plus each zone of the
+    # joined communities, because only primary zones carry a Communal ID.
     primary_slots_used: int = 0
-    can_join_community: bool = False
+    remaining_primary: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -78,8 +80,9 @@ class ZoneCapabilities:
             "can_create_secondary": self.can_create_secondary,
             "own_zone_count": self.own_zone_count,
             "joined_community_count": self.joined_community_count,
+            "joined_zone_count": self.joined_zone_count,
             "primary_slots_used": self.primary_slots_used,
-            "can_join_community": self.can_join_community,
+            "remaining_primary": self.remaining_primary,
         }
 
 
@@ -203,36 +206,36 @@ def build_capabilities(
     account_type: str | None = None,
     is_invited_member: bool = False,
     joined_communities: int = 0,
-    joined_primary_communities: int | None = None,
+    joined_zones: int | None = None,
+    joined_primary_zones: int | None = None,
 ) -> ZoneCapabilities:
     """Capabilities for ``total_zones`` own zones plus ``joined_communities``.
 
-    Each joined community uses one zone slot, so it counts toward the same
-    total as the zones the user created. Only primary zones carry a Communal
-    ID, so each joined community is also a primary zone:
-    ``joined_primary_communities`` (by default ``joined_communities``) counts
-    toward the primary limit too.
+    Only primary zones carry a Communal ID, so each zone of a joined community
+    is one primary zone. ``joined_zones`` (by default 1 per community) counts
+    toward the same total as the zones the user created, and
+    ``joined_primary_zones`` (by default ``joined_zones``) toward the primary
+    limit.
     """
     joined = max(0, int(joined_communities))
-    joined_primary = (
-        joined
-        if joined_primary_communities is None
-        else max(0, int(joined_primary_communities))
-    )
+    zones = joined if joined_zones is None else max(0, int(joined_zones))
+    primary_zones = zones if joined_primary_zones is None else max(0, int(joined_primary_zones))
     caps = _build_capabilities_for_total(
         role,
-        total_zones=total_zones + joined,
+        total_zones=total_zones + zones,
         admin_primary_count=admin_primary_count,
         account_type=account_type,
         is_invited_member=is_invited_member,
-        joined_primary=joined_primary,
+        joined_primary=primary_zones,
     )
     caps.own_zone_count = max(0, int(total_zones))
     caps.joined_community_count = joined
+    caps.joined_zone_count = zones
     if caps.reason and joined:
         caps.reason = (
-            f"{caps.reason} Each community you joined counts as 1 primary zone "
-            f"({joined} joined)."
+            f"{caps.reason} Each zone of a community you joined counts as 1 "
+            f"primary zone ({zones} {'zone' if zones == 1 else 'zones'} in "
+            f"{joined} joined {'community' if joined == 1 else 'communities'})."
         )
     return caps
 
@@ -249,7 +252,8 @@ def _build_capabilities_for_total(
     normalized = (role or "").strip().lower()
     account_key = str(account_type or "").strip().lower()
     # Primary zones this user has: the account's primary zones (an Individual's
-    # own, or the administrator's, which members share) plus joined communities.
+    # own, or the administrator's, which members share) plus the zones of the
+    # joined communities.
     primary_used = max(0, int(admin_primary_count)) + max(0, int(joined_primary))
 
     # Solo Individual = self sign-up OR provisioned by system admin (Private QR):
@@ -283,7 +287,7 @@ def _build_capabilities_for_total(
             can_create_secondary=remaining_total > 0,
             primary_slots_used=primary_used,
             # Their one primary is a community, so they hold one at a time.
-            can_join_community=primary_used < INDIVIDUAL_PRIMARY_ZONE_LIMIT,
+            remaining_primary=max(0, INDIVIDUAL_PRIMARY_ZONE_LIMIT - primary_used),
         )
 
     max_primary = max_admin_primary_zones()
@@ -316,8 +320,7 @@ def _build_capabilities_for_total(
             can_create_primary=can_primary,
             can_create_secondary=can_secondary,
             primary_slots_used=primary_used,
-            # A community needs a free zone slot and a free primary slot.
-            can_join_community=can_primary,
+            remaining_primary=max(0, max_primary - primary_used),
         )
 
     max_total = member_limit
@@ -349,19 +352,20 @@ def _build_capabilities_for_total(
         can_create_primary=False,
         can_create_secondary=remaining_total > 0,
         primary_slots_used=primary_used,
-        can_join_community=remaining_total > 0 and primary_used < max_primary,
+        remaining_primary=max(0, max_primary - primary_used),
     )
 
 
 def primary_quota_message(capabilities: ZoneCapabilities) -> str:
-    """Why no primary slot is free, naming the joined communities that use one."""
+    """Why no primary slot is free, naming the joined community zones that use some."""
     message = (
         f"Maximum of {capabilities.max_primary} primary zones for administrators reached."
     )
     joined = max(0, capabilities.primary_slots_used - capabilities.admin_primary_count)
     if joined:
         message += (
-            f" Each community you joined counts as 1 primary zone ({joined} joined)."
+            " Each zone of a community you joined counts as 1 primary zone "
+            f"({joined} in use)."
         )
     return message
 
@@ -462,16 +466,18 @@ def capabilities_for_owner(db: Session, owner: Owner) -> ZoneCapabilities:
         total = count_zones_for_creator(db, owner.id)
     admin_primary = admin_primary_count_for_account(db, owner)
     slots = list_joined_community_slots(db, owner)
+    in_total = [slot for slot in slots if slot.counts_toward_limit]
     return build_capabilities(
         owner.role.value,
         total_zones=total,
         admin_primary_count=admin_primary,
         account_type=owner.account_type.value,
         is_invited_member=invited,
-        joined_communities=sum(1 for slot in slots if slot.counts_toward_limit),
-        # Every joined community is a primary zone, including a Solo
+        joined_communities=len(in_total),
+        joined_zones=sum(slot.zones_counted for slot in in_total),
+        # Every joined community holds primary zones, including a Solo
         # Individual's first one, which uses no secondary slot.
-        joined_primary_communities=len(slots),
+        joined_primary_zones=sum(slot.zones_counted for slot in slots),
     )
 
 
