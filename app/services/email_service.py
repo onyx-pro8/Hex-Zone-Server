@@ -282,7 +282,7 @@ def send_checkout_verification_email(*, to_email: str, code: str) -> dict[str, A
     plain = f"Your Safe Zone Patrol plan verification code is {code}.\n\n{footer}\n"
     return _send_resend_email(
         to_email=to_email,
-        subject="Your Safe Zonne Patrol Verification Code",
+        subject="Your Safe Zone Patrol Verification Code",
         plain=plain,
         html=_code_email_html(
             heading="Confirm your plan change",
