@@ -30,10 +30,10 @@ def _build_registration_email(
     expires_at_iso: str,
     contact: dict[str, str],
 ) -> EmailMessage:
-    from_name = settings.REGISTRATION_CODE_EMAIL_FROM_NAME.strip() or "Hex Zone"
+    from_name = settings.REGISTRATION_CODE_EMAIL_FROM_NAME.strip() or "Safe Zone Patrol"
     from_addr = settings.SMTP_FROM.strip()
     msg = EmailMessage()
-    msg["Subject"] = f"Your Hex Zone registration code — {pricing_tier_label}"
+    msg["Subject"] = f"Your Safe Zone Patrol Verification Code — {pricing_tier_label}"
     msg["From"] = f"{from_name} <{from_addr}>"
     msg["To"] = to_email
 
@@ -44,7 +44,7 @@ def _build_registration_email(
 
     plain = f"""Hello,
 
-Your Hex Zone administrator registration is ready.
+Your Safe Zone Patrol administrator registration is ready.
 
 Registration code (REG-CODE): {registration_code}
 API key (pre-allocated):       {api_key}
@@ -68,7 +68,7 @@ Website: {support_website}
 <html lang="en">
 <body style="font-family:system-ui,sans-serif;background:#0B0E11;color:#e2e8f0;padding:24px;">
   <div style="max-width:560px;margin:0 auto;background:#151a20;border:1px solid #334155;border-radius:8px;padding:24px;">
-    <h1 style="color:#00E5D1;font-size:20px;margin:0 0 16px;">Hex Zone — Registration</h1>
+    <h1 style="color:#00E5D1;font-size:20px;margin:0 0 16px;">Safe Zone Patrol — Registration</h1>
     <p style="color:#94a3b8;">Your administrator registration details:</p>
     <table style="width:100%;border-collapse:collapse;margin:16px 0;">
       <tr><td style="padding:8px 0;color:#64748b;font-size:12px;text-transform:uppercase;">REG-CODE</td></tr>
@@ -186,7 +186,7 @@ def _send_resend_email(
     log_label: str,
 ) -> dict[str, Any]:
     """Deliver one code email. Logs the code when Resend is not configured."""
-    from_addr = (settings.RESEND_FROM_EMAIL or "").strip() or "Hex Zone <onboarding@resend.dev>"
+    from_addr = (settings.RESEND_FROM_EMAIL or "").strip() or "Safe Zone Patrol <onboarding@resend.dev>"
     api_key = (settings.RESEND_API_KEY or "").strip()
     if not api_key:
         if code:
@@ -256,14 +256,14 @@ def send_signup_verification_email(*, to_email: str, code: str) -> dict[str, Any
         f"This code expires in {ttl_minutes} minutes. "
         "If you did not create an account, you can ignore this email."
     )
-    plain = f"Your Hex Zone verification code is {code}.\n\n{footer}\n"
+    plain = f"Your Safe Zone Patrol verification code is {code}.\n\n{footer}\n"
     return _send_resend_email(
         to_email=to_email,
-        subject="Your Hex Zone verification code",
+        subject="Your Safe Zone Patrol Verification Code",
         plain=plain,
         html=_code_email_html(
             heading="Verify your email",
-            lead="Enter this code to finish creating your Hex Zone account.",
+            lead="Enter this code to finish creating your Safe Zone Patrol account.",
             code=code,
             footer=footer,
         ),
@@ -279,10 +279,10 @@ def send_checkout_verification_email(*, to_email: str, code: str) -> dict[str, A
         f"This code expires in {ttl_minutes} minutes. "
         "If you did not ask to change your plan, you can ignore this email."
     )
-    plain = f"Your Hex Zone plan verification code is {code}.\n\n{footer}\n"
+    plain = f"Your Safe Zone Patrol plan verification code is {code}.\n\n{footer}\n"
     return _send_resend_email(
         to_email=to_email,
-        subject="Confirm your Hex Zone plan change",
+        subject="Your Safe Zonne Patrol Verification Code",
         plain=plain,
         html=_code_email_html(
             heading="Confirm your plan change",
@@ -302,14 +302,14 @@ def send_password_reset_email(*, to_email: str, code: str) -> dict[str, Any]:
         f"This code expires in {ttl_minutes} minutes. "
         "If you did not ask to reset your password, you can ignore this email."
     )
-    plain = f"Your Hex Zone password reset code is {code}.\n\n{footer}\n"
+    plain = f"Your Safe Zone Patrol password reset code is {code}.\n\n{footer}\n"
     return _send_resend_email(
         to_email=to_email,
-        subject="Your Hex Zone password reset code",
+        subject="Your Safe Zone Patrol Verification Code",
         plain=plain,
         html=_code_email_html(
             heading="Reset your password",
-            lead="Enter this code to choose a new Hex Zone password.",
+            lead="Enter this code to choose a new Safe Zone Patrol password.",
             code=code,
             footer=footer,
         ),
