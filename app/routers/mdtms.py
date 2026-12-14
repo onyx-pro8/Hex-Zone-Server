@@ -14,6 +14,10 @@ calls ``POST /mdtms/broadcast`` with its client secret and the seller's SZP id, 
 the listing goes out as that seller's SERVICE message (topic Products), carrying a
 "View product" link back to MDTMS.
 
+The MDTMS server also tells one person about their order: it calls
+``POST /mdtms/notify`` with its client secret and that person's SZP id, and SZP
+delivers a PRIVATE message from "MDTMS" to that account only.
+
 Codes are short-lived, single-use, bound to the redirect URI and signed with a key
 derived from ``SECRET_KEY`` so they can never be used as SZP session tokens.
 """
@@ -37,7 +41,7 @@ from app.middleware.auth import require_auth
 from app.models.owner import Owner
 from app.domain.service_pa_topics import SERVICE_PA_TOPICS, ServicePaValidationError
 from app.schemas.message_feature import MessageFeatureType, PropagationMessageCreate
-from app.services import message_feature_service
+from app.services import mdtms_notice_service, message_feature_service
 
 router = APIRouter(prefix="/mdtms", tags=["mdtms"])
 
@@ -216,6 +220,33 @@ def _allowed_link_origins() -> set[str]:
     return origins
 
 
+def _check_link(link: str) -> None:
+    if not any(link == origin or link.startswith(origin + "/") for origin in _allowed_link_origins()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error_code": "MDTMS_BAD_LINK", "message": "The link must point at MDTMS."},
+        )
+
+
+def _active_subject(db: Session, subject_id: str) -> Owner:
+    """The SZP account MDTMS names, refused when unknown or not active."""
+    try:
+        owner = db.get(Owner, int(subject_id))
+    except ValueError:
+        owner = None
+    if not owner:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "MDTMS_UNKNOWN_SUBJECT", "message": "No Safe Zone Patrol account has this id."},
+        )
+    if not owner.active or owner.expired:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error_code": "MDTMS_ACCOUNT_INACTIVE", "message": "This Safe Zone Patrol account is not active."},
+        )
+    return owner
+
+
 class MdtmsBroadcastRequest(BaseModel):
     client_id: str = Field(min_length=1, max_length=100)
     client_secret: str = Field(min_length=1, max_length=500)
@@ -246,34 +277,13 @@ async def mdtms_broadcast(payload: MdtmsBroadcastRequest, db: Session = Depends(
     _check_client(payload.client_id, payload.client_secret)
 
     link = payload.link_url.strip()
-    if not any(link == origin or link.startswith(origin + "/") for origin in _allowed_link_origins()):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error_code": "MDTMS_BAD_LINK", "message": "The product link must point at MDTMS."},
-        )
+    _check_link(link)
     if payload.subtopic not in _PRODUCT_SUBTOPICS:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"error_code": "MDTMS_BAD_SUBTOPIC", "message": "Unknown Products subtopic."},
         )
-    try:
-        owner_id = int(payload.subject_id)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error_code": "MDTMS_UNKNOWN_SUBJECT", "message": "No Safe Zone Patrol account has this id."},
-        ) from exc
-    owner = db.get(Owner, owner_id)
-    if not owner:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error_code": "MDTMS_UNKNOWN_SUBJECT", "message": "No Safe Zone Patrol account has this id."},
-        )
-    if not owner.active or owner.expired:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"error_code": "MDTMS_ACCOUNT_INACTIVE", "message": "This Safe Zone Patrol account is not active."},
-        )
+    owner = _active_subject(db, payload.subject_id)
 
     message = PropagationMessageCreate(
         type=MessageFeatureType.SERVICE,
@@ -315,3 +325,47 @@ async def mdtms_broadcast(payload: MdtmsBroadcastRequest, db: Session = Depends(
         skipped=bool(result.get("skipped")),
         reason=None if delivered else "Nobody is in a zone around the pickup location yet.",
     )
+
+
+class MdtmsNotifyRequest(BaseModel):
+    client_id: str = Field(min_length=1, max_length=100)
+    client_secret: str = Field(min_length=1, max_length=500)
+    subject_id: str = Field(min_length=1, max_length=64, description="The SZP account id of the person to tell.")
+    text: str = Field(min_length=1, max_length=2000)
+    link_url: str = Field(min_length=8, max_length=500)
+    link_label: str = Field(default="View order", min_length=1, max_length=40)
+
+
+class MdtmsNotifyResponse(BaseModel):
+    message_id: str | None
+    delivered: bool
+    reason: str | None = None
+
+
+@router.post(
+    "/notify",
+    response_model=MdtmsNotifyResponse,
+    summary="MDTMS server: send one person a PRIVATE message from MDTMS, such as a new order",
+)
+async def mdtms_notify(payload: MdtmsNotifyRequest, db: Session = Depends(get_db)):
+    _check_client(payload.client_id, payload.client_secret)
+    link = payload.link_url.strip()
+    _check_link(link)
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error_code": "MDTMS_EMPTY_TEXT", "message": "The message has no text."},
+        )
+    owner = _active_subject(db, payload.subject_id)
+
+    result = mdtms_notice_service.create_notice(
+        db, owner, text=text, link_url=link, link_label=payload.link_label.strip() or "View order"
+    )
+    if result is None:
+        return MdtmsNotifyResponse(
+            message_id=None, delivered=False, reason="This person has blocked PRIVATE messages."
+        )
+    db.commit()
+    await mdtms_notice_service.deliver_notice(db, owner, result)
+    return MdtmsNotifyResponse(message_id=str(result["id"]), delivered=True)

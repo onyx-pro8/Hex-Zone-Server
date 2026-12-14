@@ -845,7 +845,8 @@ class ZoneMessageResponse(BaseModel):
         default=None,
         description=(
             "**`owners.id`** of the sender for member posts; null for system/guest-originated "
-            "**ZoneMessageEvent** rows in guest access threads."
+            "**ZoneMessageEvent** rows in guest access threads; **0** for PRIVATE messages from MDTMS, which "
+            "cannot be replied to."
         ),
     )
     receiver_id: Optional[int] = Field(
@@ -972,7 +973,7 @@ class ZoneMessageResponse(BaseModel):
     )
     link_url: Optional[str] = Field(
         default=None,
-        description="PA / SERVICE web link (http or https) to show as a button under the message, e.g. an MDTMS product from **`body_json.link_url`**.",
+        description="Web link (http or https) to show as a button under a PA / SERVICE or MDTMS order message, e.g. an MDTMS product from **`body_json.link_url`**.",
     )
     link_label: Optional[str] = Field(
         default=None,

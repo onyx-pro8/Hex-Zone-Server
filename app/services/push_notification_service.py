@@ -221,7 +221,10 @@ async def send_alarm_push_to_owners(
                 network_from_sender = str(getattr(sender, "zone_id", "") or "").strip()
     except (TypeError, ValueError):
         network_from_sender = ""
-    if network_from_sender and zone_from_meta:
+    # Members can put anything in the metadata, but their messages carry a sender id.
+    if metadata.get("flow") == "mdtms_notice" and not sender_id:
+        title_prefix = "MDTMS"
+    elif network_from_sender and zone_from_meta:
         title_prefix = f"{network_from_sender} · {zone_from_meta}"
     elif zone_from_meta:
         title_prefix = zone_from_meta

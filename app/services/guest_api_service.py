@@ -537,13 +537,18 @@ def zone_message_event_to_member_zone_message_response(
     link_url = None
     link_label = None
     message_text = row.text
-    if row.type in (CanonicalMessageType.PA.value, CanonicalMessageType.SERVICE.value):
-        # A button under the message, e.g. "View product" on an MDTMS listing: plain web links only.
+    from app.services.mdtms_notice_service import MDTMS_CLIENT_SENDER_ID, is_mdtms_notice
+
+    from_mdtms = is_mdtms_notice(row)
+    is_service_pa = row.type in (CanonicalMessageType.PA.value, CanonicalMessageType.SERVICE.value)
+    if is_service_pa or from_mdtms:
+        # A button under the message, e.g. "View product" or "View order" from MDTMS: plain web links only.
         raw_link = body.get("link_url")
         if isinstance(raw_link, str) and raw_link.strip().lower().startswith(("https://", "http://")):
             link_url = raw_link.strip()[:500]
             raw_label = body.get("link_label")
             link_label = (raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else "Open link")[:40]
+    if is_service_pa:
         raw_subject = body.get("subject")
         raw_topic = body.get("topic")
         raw_subtopic = body.get("subtopic")
@@ -630,7 +635,7 @@ def zone_message_event_to_member_zone_message_response(
     return ZoneMessageResponse(
         id=row.id,
         zone_id=str(privacy["zone_id"]),
-        sender_id=privacy.get("sender_id"),
+        sender_id=MDTMS_CLIENT_SENDER_ID if from_mdtms else privacy.get("sender_id"),
         receiver_id=row.receiver_id,
         broadcast_name=privacy.get("broadcast_name"),
         type=row.type,

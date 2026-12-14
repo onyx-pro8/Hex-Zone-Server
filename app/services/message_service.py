@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.domain.message_types import normalize_message_type, type_category, type_scope
 from app.models.zone_message_event import ZoneMessageEvent
+from app.services.mdtms_notice_service import is_mdtms_notice
 
 
 def create_zone_message(db: Session, sender_id: int, payload: dict) -> dict:
@@ -65,4 +66,7 @@ def list_new_messages(db: Session, since_iso: str) -> list[dict]:
             "createdAt": row.created_at.isoformat(),
         }
         for row in rows
+        # This list is not limited to the caller's own messages, so a person's
+        # MDTMS order messages stay out of it.
+        if not is_mdtms_notice(row)
     ]
