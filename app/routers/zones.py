@@ -1965,6 +1965,42 @@ async def join_communal_id(
     )
 
 
+class CommunalWelcomeResponse(BaseModel):
+    communal_id: str
+    joined: bool
+    welcome_message: Optional[str] = None
+
+
+@router.get(
+    "/communal-ids/{reference_id}/welcome",
+    response_model=CommunalWelcomeResponse,
+    summary="The welcome message of a joined Communal ID",
+    description=(
+        "The same welcome message the join returned, so the website can show it "
+        "each time the account picks this community, on any device. "
+        "`welcome_message` is null when the account has not joined it."
+    ),
+)
+async def communal_id_welcome(
+    reference_id: str = Path(..., min_length=3, max_length=32),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.communal_zone_service import owner_has_joined_communal
+
+    owner = owner_crud.get_owner(db, current_user["user_id"])
+    if not owner:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner not found")
+    normalized = normalize_reference_id(reference_id)
+    if not owner_has_joined_communal(db, owner, normalized):
+        return CommunalWelcomeResponse(communal_id=normalized, joined=False)
+    return CommunalWelcomeResponse(
+        communal_id=normalized,
+        joined=True,
+        welcome_message=_communal_welcome_text(db, owner, normalized),
+    )
+
+
 class CommunalLeaveResponse(BaseModel):
     communal_id: str
     left: bool
